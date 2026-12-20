@@ -1,8 +1,10 @@
 // Bakes the per-quad tint cache that cube vertex programs read (`chunk/gpu/tint_cache.rs`).
-import render::chunk::tint_cache_entry;
+import render::chunk::{tint_cache_entry, tint_cache_entry_reads_seasonal_palette};
 
 // The job count in `x` of the first element, then per job: first packed quad, quad count,
-// origin slot and padding. The buffer persists, so entries past the count are stale.
+// origin slot and 1 when only the seasonal palette changed since the job's quads were last
+// baked, which leaves every other entry as it is. The buffer persists, so entries past the
+// count are stale.
 @group(1) @binding(0) var<storage, read> bake_jobs: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read_write> baked_tints: array<vec4<u32>>;
 
@@ -20,5 +22,6 @@ fn bake(
     if (local >= job.y) { return; }
     let quad = job.x + local;
     if (quad >= arrayLength(&baked_tints)) { return; }
+    if (job.w != 0u && !tint_cache_entry_reads_seasonal_palette(quad, job.z)) { return; }
     baked_tints[quad] = tint_cache_entry(quad, job.z);
 }

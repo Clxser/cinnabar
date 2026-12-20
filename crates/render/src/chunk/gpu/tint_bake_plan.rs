@@ -13,7 +13,8 @@ pub(crate) const SOURCE_STORAGE_BINDINGS: [u32; 5] = [1, 2, 3, 7, 8];
 /// Storage buffers in group 1: the jobs and the cache.
 const OUTPUT_STORAGE_BINDINGS: u32 = 2;
 
-/// One bake job: first packed quad, quad count, origin slot and padding.
+/// One bake job: first packed quad, quad count, origin slot, and 1 when only quads that read
+/// the seasonal palette are rebaked.
 pub(crate) type Job = [u32; 4];
 /// Jobs the first job buffer of a cache holds; it doubles when a bake needs more.
 pub(crate) const INITIAL_JOB_CAPACITY: u32 = 256;
@@ -135,11 +136,16 @@ pub(crate) fn job(quads: Range<u32>, metadata: u32, entries: u64) -> Option<Job>
 
 /// Pieces of `job` that each span at most `limit` workgroups along `x`.
 pub(crate) fn split(job: Job, limit: u32) -> impl Iterator<Item = Job> {
-    let [start, count, metadata, _] = job;
+    let [start, count, metadata, seasonal] = job;
     let span = limit.max(1).saturating_mul(WORKGROUP_SIZE);
     (0..count.div_ceil(span)).map(move |piece| {
         let offset = piece * span;
-        [start + offset, (count - offset).min(span), metadata, 0]
+        [
+            start + offset,
+            (count - offset).min(span),
+            metadata,
+            seasonal,
+        ]
     })
 }
 

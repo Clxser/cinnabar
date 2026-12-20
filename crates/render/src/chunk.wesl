@@ -4,7 +4,7 @@ import render::material::{MaterialGpu, materials, positional_material_id, textur
 @if(ENHANCED_SHADOW)
 import render::enhanced::caster::caster_clip;
 import bevy_render::view::View;
-import render::biome_tint::{blended_biome_tint, blended_biome_tint_gamma, positional_uniform_tint_gamma, uniform_biome_tint_gamma};
+import render::biome_tint::{blended_biome_tint, blended_biome_tint_gamma, material_reads_seasonal_palette, positional_uniform_tint_gamma, uniform_biome_tint_gamma};
 import render::world_projection::{section_camera_offset, camera_offset_clip};
 import render::lighting::{light_ao_factor, light_colour, lit_colour, material_ambient_occlusion, material_face_shade, point_lit_terrain_light_colour, tint_to_gamma, tint_to_linear, terrain_light_levels};
 @if(ALPHA_TO_COVERAGE)
@@ -403,6 +403,12 @@ fn tint_cache_entry(quad_index: u32, metadata_index: u32) -> vec4<u32> {
     let uniform_tint = uniform_biome_tint_gamma(material.flags & 0x30u, material.flags, record);
     if (!takes_one_block_blend(uniform_tint, material.flags, cube.width, cube.height)) { return vec4(0u); }
     return vec4(bitcast<vec3<u32>>(one_block_blend(material.flags, record, cube.local_origin, cube.chunk_origin.xyz)), 1u);
+}
+
+/// Whether the cache entry of packed quad `quad_index` can depend on the seasonal palette.
+fn tint_cache_entry_reads_seasonal_palette(quad_index: u32, metadata_index: u32) -> bool {
+    let cube = cube_quad(quad_index, metadata_index);
+    return material_reads_seasonal_palette(materials(cube.selected_material_id).flags);
 }
 
 /// Pending bakes use the uncached program for the entire frame.

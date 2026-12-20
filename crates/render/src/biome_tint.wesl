@@ -216,6 +216,12 @@ fn tint_domain_colour(index: u32, tint_kind: u32, material_flags: u32, world_pos
     return vec4(special_foliage_tint(tint, material_flags), 1.0);
 }
 
+// Whether any tint of this material can read the seasonal palette: only these change when the
+// palette alone is refreshed.
+fn material_reads_seasonal_palette(material_flags: u32) -> bool {
+    return (material_flags & MATERIAL_SEASONAL_FOLIAGE) != 0u;
+}
+
 fn special_foliage_tint(tint: u32, material_flags: u32) -> vec3<f32> {
     if ((material_flags & MATERIAL_SEASONAL_FOLIAGE) != 0u && (tint_flags(tint) & BIOME_SEASONAL_FOLIAGE) != 0u) {
         var species = SEASONAL_DEFAULT_CELL;

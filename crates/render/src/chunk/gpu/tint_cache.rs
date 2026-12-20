@@ -144,6 +144,9 @@ pub(in crate::chunk) struct TintCacheState {
     /// the entries still waiting were already cleared.
     pending: HashMap<Entity, Owed>,
     bake_all: bool,
+    /// Whether the owed `bake_all` follows a change of the seasonal palette alone over a
+    /// complete cache, so only quads that read that palette are rebaked.
+    seasonal_refresh: bool,
     /// Jobs the last bake owed beyond the job buffer, which the next preparation grows toward.
     wanted_jobs: usize,
 }
@@ -156,6 +159,9 @@ struct Owed {
     /// Whether the entries past `done` were cleared since the allocation was last uploaded, so
     /// later frames need not clear them again while they wait.
     cleared: bool,
+    /// Whether only the allocation's quads that read the seasonal palette are owed: its other
+    /// entries are complete, so they are neither rebaked nor cleared.
+    seasonal: bool,
 }
 
 /// One frame's bake: jobs one dispatch reaches, entries still waiting to be cleared, how many
@@ -172,7 +178,8 @@ struct Batch {
 impl TintCacheState {
     /// Records that `entity`'s allocation was uploaded and must be baked from its first quad.
     pub(in crate::chunk) fn queue_bake(&mut self, entity: Entity, quads: &std::ops::Range<u32>) {
-        if self.cache.is_some() && !self.bake_all {
+        // A seasonal refresh rebakes only some quads, so an upload still owes its full bake.
+        if self.cache.is_some() && (!self.bake_all || self.seasonal_refresh) {
             if quads.is_empty() {
                 self.pending.remove(&entity);
             } else {
@@ -191,22 +198,48 @@ impl TintCacheState {
         self.failed = Some((cache.quad_capacity, cache.inputs));
         self.pending.clear();
         self.bake_all = false;
+        self.seasonal_refresh = false;
         true
     }
 
-    /// Keeps a cache for `quad_capacity` quads built from `inputs`, replacing one built for
-    /// others and scheduling a full rebake. A failed allocation leaves no cache.
+    /// Keeps a cache for `quad_capacity` quads built from `inputs`, scheduling a rebake when
+    /// they change; only a new capacity allocates a new cache. A failed allocation leaves no
+    /// cache.
+    /// `palette_only_from` names the table that `inputs`' table differs from only in its
+    /// seasonal palette, if any.
     pub(in crate::chunk) fn prepare(
         &mut self,
         device: &RenderDevice,
         quad_capacity: usize,
         inputs: TintInputs,
+        palette_only_from: Option<ChunkBiomeTintResourceIdentity>,
     ) {
         let current = self
             .cache
             .as_ref()
             .is_some_and(|cache| cache.quad_capacity == quad_capacity && cache.inputs == inputs);
         if current || self.failed == Some((quad_capacity, inputs)) {
+            return;
+        }
+        let complete = !self.has_work();
+        if let Some(cache) = &mut self.cache
+            && cache.quad_capacity == quad_capacity
+        {
+            // New tables over the same arena, such as the seasonal palette refresh every five
+            // seconds of rain: rebake in place. Draws take the uncached program until the
+            // rebake completes, so no stale entry is read, and the grown job buffer lets the
+            // rebake finish in as few frames as the last full bake ended with. When only the
+            // seasonal palette changed over a complete cache, only quads reading it rebake.
+            // The source group is rebuilt on this frame's terrain rebuild, so no bake records
+            // against a replaced table.
+            self.seasonal_refresh = complete
+                && cache.inputs.materials == inputs.materials
+                && palette_only_from == Some(cache.inputs.biome_tint_table);
+            cache.inputs = inputs;
+            cache.source_group = None;
+            self.pending.clear();
+            self.bake_all = true;
+            self.wanted_jobs = 0;
             return;
         }
         let entries = plan::entry_count(quad_capacity, &device.limits());
@@ -233,6 +266,7 @@ impl TintCacheState {
         self.failed = self.cache.is_none().then_some((quad_capacity, inputs));
         self.pending.clear();
         self.bake_all = self.cache.is_some();
+        self.seasonal_refresh = false;
         self.wanted_jobs = 0;
     }
 
@@ -428,10 +462,16 @@ impl TintCacheState {
             return Batch::default();
         };
         if std::mem::take(&mut self.bake_all) {
-            self.pending = allocations
-                .keys()
-                .map(|&entity| (entity, Owed::default()))
-                .collect();
+            // Uploads queued during a seasonal refresh keep their full bake.
+            let seasonal = std::mem::take(&mut self.seasonal_refresh);
+            let owed = Owed {
+                done: 0,
+                cleared: seasonal,
+                seasonal,
+            };
+            for &entity in allocations.keys() {
+                self.pending.entry(entity).or_insert(owed);
+            }
         }
         plan_owed(
             &mut self.pending,
@@ -494,14 +534,15 @@ fn plan_owed(
     pending.retain(|&entity, owed| remaining(entity, owed.done).is_some());
     let mut owed: Vec<_> = pending
         .iter()
-        .map(|(&entity, owed)| (entity, owed.done))
+        .map(|(&entity, owed)| (entity, owed.done, owed.seasonal))
         .collect();
     owed.sort_unstable();
     let mut batch = Batch::default();
-    for (entity, done) in owed {
-        let Some(job) = remaining(entity, done) else {
+    for (entity, done, seasonal) in owed {
+        let Some(mut job) = remaining(entity, done) else {
             continue;
         };
+        job[3] = u32::from(seasonal);
         let mut baked = 0;
         let entry = pending.get_mut(&entity).expect("retained above");
         let mut waits = false;
@@ -526,6 +567,13 @@ fn plan_owed(
         }
     }
     batch
+}
+
+/// The jobs of `jobs` that rebake every quad. A seasonal job's range also holds complete
+/// entries that no later job rewrites, so its entries are never cleared; they stay owed, and
+/// draws take the uncached program until they are baked.
+fn full_jobs(jobs: &[Job]) -> Vec<Job> {
+    jobs.iter().copied().filter(|job| job[3] == 0).collect()
 }
 
 /// Group 1 of the bake: `jobs`, then the `cache` it writes.
@@ -647,7 +695,7 @@ pub(in crate::chunk) fn record_tint_bake(
         (kernel, &tint.source_group, &tint.output_group)
     else {
         // The queue keeps the work; its entries stay cleared until a bake can be recorded.
-        plan::clear(encoder, &tint.buffer, &batch.jobs);
+        plan::clear(encoder, &tint.buffer, &full_jobs(&batch.jobs));
         return;
     };
     let words = plan::job_words(&batch.jobs);
@@ -660,7 +708,7 @@ pub(in crate::chunk) fn record_tint_bake(
     if written.is_none() {
         // The buffer still holds an earlier batch: bake nothing, credit no progress, and keep
         // this batch's entries cleared until a write succeeds.
-        plan::clear(encoder, &tint.buffer, &batch.jobs);
+        plan::clear(encoder, &tint.buffer, &full_jobs(&batch.jobs));
         if owed > tint.job_capacity as usize {
             state.wanted_jobs = owed;
         }

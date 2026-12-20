@@ -73,6 +73,7 @@ impl BakeFixture {
                     table: meshing::ChunkBiomeTintIdentity::new(1, 1),
                 },
             },
+            None,
         );
         assert!(state.cache.is_some());
         state
@@ -155,6 +156,151 @@ fn bakes_reuse_buffers_and_bind_groups_until_one_is_replaced() {
     let rebound = identity(&state);
     assert_eq!(rebound.0, grown.0);
     assert_ne!(rebound.1, grown.1, "a replaced table rebinds the sources");
+}
+
+#[test]
+fn new_tables_over_the_same_arena_rebake_the_existing_cache() {
+    let fixture = BakeFixture::new();
+    let mut state = fixture.state();
+    fixture.prepare(&mut state, true, None);
+    state.bake_all = false;
+    state.cache.as_mut().unwrap().job_capacity = 4096;
+    let (jobs, source, output) = identity(&state);
+    let cache = state.cache.as_ref().unwrap().buffer.id();
+    let inputs = state.cache.as_ref().unwrap().inputs;
+    state.queue_bake(entity(1), &(0..4));
+    let refreshed = TintInputs {
+        biome_tint_table: ChunkBiomeTintResourceIdentity {
+            pointer: 2,
+            ..inputs.biome_tint_table
+        },
+        ..inputs
+    };
+    state.prepare(
+        &fixture.device,
+        64,
+        refreshed,
+        Some(inputs.biome_tint_table),
+    );
+    assert!(
+        !state.seasonal_refresh,
+        "owed work leaves entries the palette alone cannot complete"
+    );
+    let kept = state.cache.as_ref().unwrap();
+    assert_eq!(kept.buffer.id(), cache, "the cache is not reallocated");
+    assert_eq!(kept.jobs.id(), jobs, "the grown job buffer is kept");
+    assert_eq!(kept.job_capacity, 4096);
+    assert_eq!(kept.inputs, refreshed);
+    assert!(kept.source_group.is_none(), "no bake reads the old tables");
+    assert!(state.bake_all && state.pending.is_empty() && state.has_work());
+    let sources = fixture.sources(None);
+    assert!(
+        !state.covers(64, refreshed.biome_tint_table, &sources),
+        "draws stay uncached until the rebake completes"
+    );
+    fixture.prepare(&mut state, true, None);
+    let (_, rebuilt, kept_output) = identity(&state);
+    assert_ne!(rebuilt, source, "the terrain rebuild rebinds the sources");
+    assert_eq!(kept_output, output);
+    state.bake_all = false;
+    assert!(state.covers(64, refreshed.biome_tint_table, &sources));
+}
+
+#[test]
+fn a_palette_only_refresh_of_a_complete_cache_rebakes_only_seasonal_quads() {
+    let fixture = BakeFixture::new();
+    let mut state = fixture.state();
+    fixture.prepare(&mut state, true, None);
+    state.bake_all = false;
+    let inputs = state.cache.as_ref().unwrap().inputs;
+    let table = |pointer| ChunkBiomeTintResourceIdentity {
+        pointer,
+        ..inputs.biome_tint_table
+    };
+    let refreshed = TintInputs {
+        biome_tint_table: table(2),
+        ..inputs
+    };
+    state.prepare(&fixture.device, 64, refreshed, Some(table(7)));
+    assert!(
+        !state.seasonal_refresh,
+        "a palette change from another table rebakes everything"
+    );
+    state.bake_all = false;
+    let next = TintInputs {
+        biome_tint_table: table(3),
+        ..inputs
+    };
+    state.prepare(&fixture.device, 64, next, Some(table(2)));
+    assert!(state.seasonal_refresh && state.bake_all && state.has_work());
+    assert!(!state.covers(64, table(3), &fixture.sources(None)));
+    state.queue_bake(entity(9), &(0..4));
+    assert_eq!(
+        state.pending.get(&entity(9)),
+        Some(&Owed::default()),
+        "an upload during the refresh keeps its full bake"
+    );
+}
+
+#[test]
+fn seasonal_jobs_carry_their_flag_and_never_clear_complete_entries() {
+    // Two pieces per dispatch: the whole seasonal allocation and the upload's first piece.
+    let resident = |e: Entity| match e.index_u32() {
+        1 => Some((0..64, 0)),
+        2 => Some((1000..1512, 1)),
+        _ => None,
+    };
+    let seasonal = Owed {
+        done: 0,
+        cleared: true,
+        seasonal: true,
+    };
+    let mut pending: HashMap<Entity, Owed> =
+        [(entity(1), seasonal), (entity(2), Owed::default())].into();
+    // Room for every piece of both, so the order allocations bake in does not matter.
+    let batch = plan_owed(&mut pending, resident, 4096, 1, 16);
+    assert_eq!(batch.jobs.len(), 9);
+    assert!(
+        batch
+            .jobs
+            .iter()
+            .all(|job| job[3] == u32::from(job[2] == 0)),
+        "the seasonal allocation's job carries the flag; the upload's pieces do not"
+    );
+    assert_eq!(
+        full_jobs(&batch.jobs).len(),
+        8,
+        "only the upload's pieces may be cleared"
+    );
+    // One piece per dispatch: whichever bakes first, only the upload's entries are cleared.
+    let mut pending: HashMap<Entity, Owed> =
+        [(entity(1), seasonal), (entity(2), Owed::default())].into();
+    let batch = plan_owed(&mut pending, resident, 4096, 1, 1);
+    assert!(!batch.waiting.is_empty());
+    assert!(
+        batch
+            .waiting
+            .iter()
+            .all(|piece| piece[3] == 0 && piece[2] == 1),
+        "a waiting seasonal allocation keeps its complete entries"
+    );
+}
+
+#[test]
+fn only_seasonal_palette_edits_count_as_palette_refreshes() {
+    use super::super::bind_groups::differs_only_in_seasonal_palette;
+    use render_scene::BiomeTint;
+    let previous = [BiomeTint::default(), BiomeTint::default()];
+    let mut seasonal = previous;
+    seasonal[1].seasonal_foliage[0] = [0.9, 0.9, 0.9];
+    assert!(differs_only_in_seasonal_palette(&previous, &seasonal));
+    let mut grass = seasonal;
+    grass[0].grass = [0.5, 0.5, 0.5];
+    assert!(!differs_only_in_seasonal_palette(&previous, &grass));
+    let mut flags = seasonal;
+    flags[1].flags = 1;
+    assert!(!differs_only_in_seasonal_palette(&previous, &flags));
+    assert!(!differs_only_in_seasonal_palette(&previous, &previous[..1]));
 }
 
 #[test]
@@ -307,7 +453,7 @@ fn cached_draws_require_a_completed_bake_over_the_current_sources() {
         state.covers(64, table, &sources),
         "liquid-only replacement has no cube tints"
     );
-    state.prepare(&fixture.device, usize::MAX, inputs);
+    state.prepare(&fixture.device, usize::MAX, inputs, None);
     assert_eq!(state.capacity_bytes(), 0);
     assert!(!state.has_work());
 }

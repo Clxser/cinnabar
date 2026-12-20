@@ -143,6 +143,22 @@ pub(in crate::chunk) struct PreparedChunkBiomeTints {
     pub(in crate::chunk) buffer: Buffer,
     /// The blend kernel's constant lookup tables; see `biome_lattice::query_table_words`.
     pub(in crate::chunk) query_tables: Buffer,
+    /// The table this one replaced when the two differ only in their seasonal palettes.
+    pub(in crate::chunk) palette_only_from: Option<ChunkBiomeTintResourceIdentity>,
+}
+
+/// Whether `next` keeps every entry of `previous` but for its seasonal palette.
+pub(in crate::chunk) fn differs_only_in_seasonal_palette(
+    previous: &[BiomeTint],
+    next: &[BiomeTint],
+) -> bool {
+    previous.len() == next.len()
+        && previous.iter().zip(next).all(|(previous, next)| {
+            BiomeTint {
+                seasonal_foliage: next.seasonal_foliage,
+                ..*previous
+            } == *next
+        })
 }
 
 #[derive(Resource, Default)]
@@ -195,6 +211,15 @@ pub(in crate::chunk) fn prepare_chunk_biome_tints(
     ) {
         return;
     }
+    let palette_only_from = gpu
+        .prepared
+        .as_ref()
+        .map(|prepared| prepared.identity)
+        .filter(|_| {
+            gpu._retained_entries.as_deref().is_some_and(|previous| {
+                differs_only_in_seasonal_palette(previous, source.entries())
+            })
+        });
     let entries = prepare_biome_tint_entries(source.entries());
     let buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("packed chunk biome tints"),
@@ -214,6 +239,7 @@ pub(in crate::chunk) fn prepare_chunk_biome_tints(
         identity,
         buffer,
         query_tables,
+        palette_only_from,
     });
 }
 
@@ -442,6 +468,7 @@ pub(in crate::chunk) fn prepare_chunk_bind_group(
                 biome_tints: buffers.biome_tints,
                 biome_tint_table: buffers.biome_tint_table,
             },
+            biome_tints.palette_only_from,
         );
         buffers.tint_cache = arena.tint_cache.id();
     }
