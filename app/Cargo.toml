@@ -55,8 +55,9 @@ frame-trace = ["bevy/trace", "bevy/debug", "dep:tracing-chrome"]
 tracy = ["bevy/trace", "bevy/debug", "dep:tracing-tracy", "dep:profiling", "chunk-pipeline/tracy", "render/tracy", "client-ui/tracy", "protocol/tracy"]
 # Compiles the offline pack reports and benchmarks into the test build.
 reports = []
-# Opt-in allocator for release-profile measurements.
-mimalloc = ["dep:mimalloc"]
+# Selects mimalloc on every target. Windows builds always use it: the system heap spends
+# measurably more main-thread time in a frame than mimalloc does.
+mimalloc = []
 
 [dependencies]
 tokio.workspace = true
@@ -125,7 +126,7 @@ ui-screens = { path = "../crates/ui-screens" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 test-alloc = { path = "../crates/test-alloc", optional = true }
-mimalloc = { workspace = true, optional = true }
+mimalloc.workspace = true
 client-extensions = { path = "../crates/client-extensions" }
 bootstrap-ui = { path = "../crates/bootstrap-ui" }
 first-run = { path = "../crates/first-run" }

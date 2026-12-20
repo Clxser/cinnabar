@@ -505,6 +505,16 @@ SOFTWARE.
 - Copyright: 2021 Christopher Berner.
 - Full selected license: `assets/licenses/redb-MIT.txt`, included in packaged resources.
 
+## mimalloc memory allocator
+
+- Source: https://github.com/microsoft/mimalloc, through https://github.com/purpleprotocol/mimalloc_rust
+- Dependencies: `mimalloc` and `libmimalloc-sys`, pinned in `Cargo.lock`; Windows clients use it as
+  the process allocator, and other targets with the `mimalloc` feature.
+- License: MIT.
+- Copyright: 2018-2025 Microsoft Corporation, Daan Leijen (allocator); 2019 Octavian Oncescu
+  (Rust bindings).
+- Full license: `assets/licenses/mimalloc-MIT.txt`, included in packaged resources.
+
 ## tracing subscriber stack
 
 - Source: https://github.com/tokio-rs/tracing
