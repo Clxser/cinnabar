@@ -281,6 +281,14 @@ impl UiPresentationRuntime {
 }
 
 impl UiPresentationRuntime {
+    /// Whether the hunger rows the last build's HUD paints drew look the same after their next
+    /// renderer update, so a frame that is not built draws what building it would.
+    pub(in super::super) fn hud_hunger_holds(&self) -> bool {
+        [false, true].into_iter().all(|crosshair| {
+            !self.hud_painted[usize::from(crosshair)] || self.screens.hud.hunger_holds(crosshair)
+        })
+    }
+
     /// Repeats, for a frame at `now_millis` that is not built, what reusing the last build's
     /// settled HUD paints does besides drawing; `false` when a paint would draw differently.
     pub(in super::super) fn repeat_hud_paints(&mut self, now_millis: u64) -> bool {

@@ -20,7 +20,7 @@ use ui_engine::{
     frame::EngineFrame,
 };
 
-use crate::hud_renderers::{HudPaint, HudRenderer, HungerAnimation};
+use crate::hud_renderers::{HudPaint, HudRenderer, HungerAnimation, HungerPaint};
 
 mod chat;
 #[cfg(test)]
@@ -144,6 +144,8 @@ struct RetainedHud {
     drawn: Option<(HudPaint, Vec<IconRef>, ChatColors)>,
     /// Hunger controls the paint advanced, advanced again whenever it is reused.
     hunger: Vec<(String, Option<u64>)>,
+    /// Whether a hunger control the paint advanced drew its row shaking.
+    hunger_shook: bool,
     /// Whether the screen's last paint reused the retained one.
     reused: bool,
     /// Actual effect artwork bounds, retained alongside its paint.
@@ -155,14 +157,33 @@ type ChatColors = [Option<char>; 2];
 
 impl RetainedHud {
     /// Whether a paint of `paint`, `icons` and `colors` would draw what the retained one did.
-    /// Shaking hunger icons change with every paint, so they always paint.
-    fn unchanged(&self, paint: &HudPaint, icons: &[IconRef], colors: ChatColors) -> bool {
+    /// Hunger icons shake on some renderer updates while saturation is empty, so a paint between
+    /// two shakes repeats only while its hunger rows hold still.
+    fn unchanged(
+        &self,
+        paint: &HudPaint,
+        icons: &[IconRef],
+        colors: ChatColors,
+        hunger: &HungerAnimation,
+    ) -> bool {
         self.drawn
             .as_ref()
             .is_some_and(|(drawn, drawn_icons, drawn_colors)| {
                 drawn.paints_as(paint) && drawn_icons.as_slice() == icons && *drawn_colors == colors
             })
-            && (!paint.hunger.saturation_empty || self.hunger.is_empty())
+            && self.hunger_holds(&paint.hunger, hunger)
+    }
+
+    /// Whether the hunger rows the retained paint drew from `paint` look the same after the next
+    /// renderer update: none shook, and none would shake on that update.
+    fn hunger_holds(&self, paint: &HungerPaint, hunger: &HungerAnimation) -> bool {
+        !paint.saturation_empty
+            || self.hunger.is_empty()
+            || (!self.hunger_shook
+                && self
+                    .hunger
+                    .iter()
+                    .all(|(key, instance)| !paint.shakes_at(hunger.next(key, *instance))))
     }
 }
 
@@ -310,7 +331,8 @@ impl HudScreens {
             (&mut self.hud, &mut self.hud_paint)
         };
         screen.keeps_bindings = true;
-        let reuse = renderers_unchanged && retained.unchanged(paint, icons, [color, mention]);
+        let reuse = renderers_unchanged
+            && retained.unchanged(paint, icons, [color, mention], &hunger_animation.borrow());
         let paints = retained.paint.paints;
         let caller = std::mem::take(&mut frame.renderers);
         let effect_bounds = ui_engine::engine::PaintBounds::default();
@@ -351,23 +373,37 @@ impl HudScreens {
             retained.drawn = matches!(drawn, Ok(Some(_)))
                 .then(|| (paint.clone(), icons.to_vec(), [color, mention]));
             retained.hunger = advanced.into_inner();
+            retained.hunger_shook = retained.hunger.iter().any(|(key, _)| {
+                hunger_animation
+                    .current(key)
+                    .is_some_and(|updates| paint.hunger.shakes_at(updates))
+            });
         }
         drawn
     }
 
     /// Whether the HUD screen's, or the crosshair overlay's, last paint would be reused while
-    /// everything it was painted from holds: it was kept, no animation it drew still runs, and no
-    /// hunger icon shakes.
+    /// everything it was painted from holds: it was kept, no animation it drew still runs, and its
+    /// hunger rows hold still through the next renderer update.
     pub fn settled(&self, engine: &FormEngine, crosshair: bool) -> bool {
-        let retained = if crosshair {
+        engine.retained_settled(&self.retained(crosshair).paint) && self.hunger_holds(crosshair)
+    }
+
+    /// Whether the hunger rows of the HUD screen's, or the crosshair overlay's, last paint look the
+    /// same after the next renderer update, so a frame that is not built may advance them.
+    pub fn hunger_holds(&self, crosshair: bool) -> bool {
+        let retained = self.retained(crosshair);
+        retained.drawn.as_ref().is_some_and(|(paint, _, _)| {
+            retained.hunger_holds(&paint.hunger, &self.hunger_animation)
+        })
+    }
+
+    fn retained(&self, crosshair: bool) -> &RetainedHud {
+        if crosshair {
             &self.crosshair_paint
         } else {
             &self.hud_paint
-        };
-        engine.retained_settled(&retained.paint)
-            && retained.drawn.as_ref().is_some_and(|(paint, _, _)| {
-                !paint.hunger.saturation_empty || retained.hunger.is_empty()
-            })
+        }
     }
 
     /// Ticks a settled paint's animations at `now` for a frame that is not built, as reusing it

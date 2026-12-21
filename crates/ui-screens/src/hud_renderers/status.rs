@@ -166,6 +166,11 @@ impl HungerPaint {
         self.sprites.iter().flatten().copied()
     }
 
+    /// Whether the row shakes at renderer update `updates`; between shakes it draws the same.
+    pub fn shakes_at(&self, updates: u64) -> bool {
+        hunger_shakes(self.saturation_empty, self.current, updates)
+    }
+
     /// Generate both layers at the same icon offset without allocating a row.
     pub fn cells(&self, updates: u64) -> impl Iterator<Item = Cell> + '_ {
         let shaking = hunger_shakes(self.saturation_empty, self.current, updates);

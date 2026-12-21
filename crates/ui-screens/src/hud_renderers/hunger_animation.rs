@@ -25,6 +25,19 @@ impl HungerAnimation {
         }
     }
 
+    /// The update count the next [`Self::advance`] of `key` as `instance` would return.
+    pub fn next(&self, key: &str, instance: Option<u64>) -> u64 {
+        match self.updates.get(key) {
+            Some(&(drawn, updates)) if drawn == instance => updates.wrapping_add(1),
+            _ => 1,
+        }
+    }
+
+    /// The update count `key` was last advanced to, when it has been.
+    pub fn current(&self, key: &str) -> Option<u64> {
+        self.updates.get(key).map(|&(_, updates)| updates)
+    }
+
     /// Advance only the custom control that survived binding and paint visibility gates.
     pub fn advance(&mut self, key: &str, instance: Option<u64>) -> u64 {
         let updates = &mut self.updates;

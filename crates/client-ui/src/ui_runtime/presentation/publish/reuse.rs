@@ -104,7 +104,8 @@ impl UiPresentationRuntime {
                     .player_model
                     .is_none_or(|revision| revision == self.player_model_revision)
         });
-        holds && !self.collect_async_work()
+        // A hunger row that shakes on the next renderer update draws differently.
+        holds && self.hud_hunger_holds() && !self.collect_async_work()
     }
 
     /// Collects finished background work a build reads; whether any arrived, waits or still

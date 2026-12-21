@@ -908,3 +908,56 @@ fn script(harness: &mut Harness, carriers: bool) {
         "the swapped HUD repeats between game ticks"
     );
 }
+
+/// With saturation empty the hunger row shakes only on some renderer updates: frames between
+/// two shakes repeat, and every frame still draws as a fresh build does.
+#[test]
+fn empty_saturation_repeats_frames_between_hunger_shakes() {
+    let mut harness = Harness::new(fixture_presentation, FrameReuse::Skip).unwrap();
+    assert!(harness.frame(), "the first frame builds");
+    harness.run(1_000, 16);
+    harness.change(|player, runtime| {
+        player
+            .facts
+            .publish_player_game_mode(PlayerGameMode::Survival);
+        let hud = &mut runtime.session.hud;
+        hud.set_stats(stat(20, 20), stat(20, 20), stat(4, 20), stat(300, 300));
+        runtime.session.gameplay_hud.set_saturation(0.0);
+        true
+    });
+    harness.assert_changes("empty saturation", true);
+    let repeats = harness.repeats;
+    harness.run(2_000, 5);
+    assert!(
+        harness.repeats >= repeats + 250,
+        "frames between hunger shakes repeat: {}",
+        harness.repeats - repeats
+    );
+    // A lower food level shakes more often, and frames still match fresh builds.
+    harness.change(|_, runtime| {
+        let hud = &mut runtime.session.hud;
+        hud.set_stats(hud.health(), stat(2, 20), hud.armor(), hud.air());
+        true
+    });
+    harness.assert_changes("low food", true);
+    harness.run(1_000, 5);
+}
+
+/// The audited repeats of an empty-saturation HUD match fresh builds.
+#[cfg(debug_assertions)]
+#[test]
+fn audited_empty_saturation_repeats_match_fresh_builds() {
+    let mut harness = Harness::new(fixture_presentation, FrameReuse::Audit).unwrap();
+    assert!(harness.frame(), "the first frame builds");
+    harness.change(|player, runtime| {
+        player
+            .facts
+            .publish_player_game_mode(PlayerGameMode::Survival);
+        let hud = &mut runtime.session.hud;
+        hud.set_stats(stat(20, 20), stat(5, 20), stat(4, 20), stat(300, 300));
+        runtime.session.gameplay_hud.set_saturation(0.0);
+        true
+    });
+    harness.assert_changes("empty saturation", true);
+    harness.run(2_000, 5);
+}
