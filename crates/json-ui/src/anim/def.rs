@@ -217,6 +217,22 @@ fn pair(value: Option<&Value>) -> [f32; 4] {
 }
 
 impl AnimNode {
+    /// Whether the node writes one value for its whole run, so a control it plays draws as if
+    /// it only waited: a wait, or an alpha, offset or size animation whose ends match.
+    pub(crate) fn holds_one_value(&self) -> bool {
+        match self.kind {
+            AnimKind::Wait => true,
+            AnimKind::Alpha | AnimKind::Offset | AnimKind::Size => {
+                self.from == self.to && self.from_expr == self.to_expr
+            }
+            AnimKind::Clip
+            | AnimKind::Color
+            | AnimKind::FlipBook
+            | AnimKind::Aseprite
+            | AnimKind::Uv => false,
+        }
+    }
+
     /// The node `props` (already substituted) define; `None` without a known type.
     pub fn parse(props: &Map<String, Value>) -> Option<Self> {
         let kind = AnimKind::from_name(props.get("anim_type")?.as_str()?)?;

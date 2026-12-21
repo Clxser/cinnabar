@@ -475,13 +475,13 @@ impl Component {
     }
 
     /// Whether a running instance changes what the component writes before its next step ends:
-    /// it plays and does more than wait.
+    /// it plays and does more than wait or hold one value.
     fn changing(&self) -> bool {
         self.playing() && self.hold_ends().is_none()
     }
 
-    /// When every running instance only waits, the clock value the first wait ends at: until
-    /// then the component writes nothing new.
+    /// When every running instance only waits or holds one value, the clock value the first of
+    /// them ends at: until then the component writes nothing new.
     fn hold_ends(&self) -> Option<f64> {
         if self.destroyed {
             return None;
@@ -493,10 +493,10 @@ impl Component {
                 continue;
             }
             let node = &self.anims.graph.nodes[index];
-            if node.kind != AnimKind::Wait {
+            if !node.holds_one_value() {
                 return None;
             }
-            // A wait ends once its elapsed time reaches its duration, as `step` counts it.
+            // It ends once its elapsed time reaches its duration, as `step` counts it.
             let duration = if node.duration <= 0.0 {
                 0.0
             } else {
@@ -784,6 +784,56 @@ mod tests {
         assert_eq!(animator.sample(&anims, 2.5, None), first);
         assert!(!animator.replay(&record, 3.25), "the fade has started");
         assert!(!animator.can_replay(&record));
+    }
+
+    /// `/root` plays `hold` for three seconds, then fades out over one second.
+    fn hold_then_fade(hold: serde_json::Value) -> Arc<ControlAnims> {
+        let node = |json: serde_json::Value| AnimNode::parse(json.as_object().unwrap()).unwrap();
+        let mut anims = Arc::unwrap_or_clone(wait_then_fade(3.0));
+        let fade = anims.graph.nodes[1].clone();
+        let mut hold = node(hold);
+        hold.next = Some(1);
+        anims.graph.nodes = vec![hold, fade];
+        Arc::new(anims)
+    }
+
+    #[test]
+    fn a_paint_holding_one_value_holds_until_that_animation_ends() {
+        for hold in [
+            serde_json::json!({"anim_type":"alpha","duration":3,"from":1,"to":1}),
+            serde_json::json!({"anim_type":"size","duration":3,"from":["100%",12],"to":["100%",12]}),
+            serde_json::json!({"anim_type":"offset","duration":3,"from":[2,4],"to":[2,4]}),
+        ] {
+            let anims = hold_then_fade(hold.clone());
+            let mut animator = Animator::new();
+            animator.record();
+            let first = animator.sample(&anims, 1.0, None);
+            let record = animator.finish_record();
+            assert!(!record.playing(), "{hold} draws one value");
+            assert_eq!(record.holds_until(), Some(3.0), "{hold}");
+            assert!(animator.replay(&record, 2.5), "{hold} still holds at 2.5 s");
+            assert_eq!(animator.sample(&anims, 2.5, None), first, "{hold}");
+            assert!(
+                !animator.replay(&record, 3.25),
+                "{hold}: the fade has started"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paint_drawn_while_ends_differ_is_playing() {
+        for hold in [
+            serde_json::json!({"anim_type":"alpha","duration":3,"from":1,"to":0.5}),
+            serde_json::json!({"anim_type":"size","duration":3,"from":["100%",12],"to":["100%",0]}),
+        ] {
+            let anims = hold_then_fade(hold.clone());
+            let mut animator = Animator::new();
+            animator.record();
+            animator.sample(&anims, 1.0, None);
+            let record = animator.finish_record();
+            assert!(record.playing(), "{hold}");
+            assert_eq!(record.holds_until(), None, "{hold}");
+        }
     }
 
     #[test]
