@@ -240,6 +240,9 @@ impl UiPresentationRuntime {
             },
             &mut paint_frame,
         )?;
+        if let Some(at) = self.screens.hud.holds_until(crosshair) {
+            time.changes_at(at);
+        }
         time.settled(self.screens.hud.settled(renderer, crosshair));
         self.hud_painted[usize::from(crosshair)] = true;
         if hide_crosshair {

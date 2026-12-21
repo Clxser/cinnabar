@@ -190,6 +190,15 @@ impl EngineTime<'_> {
         self.clock.now_seconds
     }
 
+    /// Records that the paint draws differently from `seconds` on, as when an animation it drew
+    /// stops waiting then. The frame builds again from the millisecond that holds `seconds`, so
+    /// it never repeats past the change.
+    #[track_caller]
+    pub fn changes_at(&self, seconds: f64) {
+        self.clock
+            .holds_until((seconds * 1_000.0).floor().max(0.0) as u64);
+    }
+
     /// Reports whether the paint's output holds while its other inputs do: no animation it
     /// drew or ticked is still running.
     #[track_caller]

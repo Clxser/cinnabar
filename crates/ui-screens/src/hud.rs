@@ -389,6 +389,12 @@ impl HudScreens {
         engine.retained_settled(&self.retained(crosshair).paint) && self.hunger_holds(crosshair)
     }
 
+    /// The clock value the HUD screen's, or the crosshair overlay's, last paint holds until while
+    /// an animation it drew only waits.
+    pub fn holds_until(&self, crosshair: bool) -> Option<f64> {
+        self.retained(crosshair).paint.holds_until()
+    }
+
     /// Whether the hunger rows of the HUD screen's, or the crosshair overlay's, last paint look the
     /// same after the next renderer update, so a frame that is not built may advance them.
     pub fn hunger_holds(&self, crosshair: bool) -> bool {

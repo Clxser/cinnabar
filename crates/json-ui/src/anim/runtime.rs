@@ -124,12 +124,21 @@ pub struct AnimationRecord {
     ticked: Vec<String>,
     met: Vec<String>,
     playing: bool,
+    /// The clock value the first drawn animation that only waits ends at, when one does: the
+    /// paint holds until then.
+    holds_until: Option<f64>,
 }
 
 impl AnimationRecord {
     /// Whether a drawn animation still advances with time, so the paint changes every frame.
     pub fn playing(&self) -> bool {
         self.playing
+    }
+
+    /// The clock value the paint holds until while a drawn animation only waits; [`None`] when
+    /// none waits.
+    pub fn holds_until(&self) -> Option<f64> {
+        self.holds_until
     }
 }
 
@@ -200,11 +209,11 @@ impl Animator {
                 component.anims = Arc::clone(anims);
             }
             let written = component.sample(now, &mut self.events, &mut self.destroyed);
-            let playing = component.playing();
+            let changing = component.changing();
             note_sample(
                 &mut self.recording,
                 &anims.key,
-                playing && !self.quiet,
+                (changing && !self.quiet, component.hold_ends()),
                 self.quiet,
             );
             return written;
@@ -223,12 +232,13 @@ impl Animator {
         component.render();
         component.tick(0.0, &mut self.events, &mut self.destroyed);
         let written = component.sample(now, &mut self.events, &mut self.destroyed);
-        let playing = component.playing();
+        let changing = component.changing();
+        let holds_until = component.hold_ends();
         self.components.insert(anims.key.clone(), component);
         note_sample(
             &mut self.recording,
             &anims.key,
-            playing && !self.quiet,
+            (changing && !self.quiet, holds_until),
             self.quiet,
         );
         written
@@ -308,14 +318,14 @@ impl Animator {
     }
 
     /// Whether a paint recorded as `record` would draw exactly as it did: every component it
-    /// drew still exists and is settled, every component it only ticked still exists, and every
-    /// root it found destroyed still is.
+    /// drew still exists and is settled or only waits, every component it only ticked still
+    /// exists, and every root it found destroyed still is.
     pub fn can_replay(&self, record: &AnimationRecord) -> bool {
         !record.playing
             && record.sampled.iter().all(|key| {
                 self.components
                     .get(key)
-                    .is_some_and(|component| !component.playing())
+                    .is_some_and(|component| !component.changing())
             })
             && record
                 .ticked
@@ -329,14 +339,25 @@ impl Animator {
 
     /// Repeats a replayable paint's bookkeeping at `now` without painting: its components tick
     /// and survive [`Self::end_frame`], and its destroyed roots stay removed. Returns `false`
-    /// when a ticked animation destroyed a control, so the paint must run again; sampling the
-    /// same components again at the same `now` changes nothing further.
+    /// when a ticked animation destroyed a control, or a drawn one stopped waiting and now
+    /// changes, so the paint must run again; sampling the same components again at the same
+    /// `now` changes nothing further.
     pub fn replay(&mut self, record: &AnimationRecord, now: f64) -> bool {
         let destroyed = self.destroyed.len();
-        for key in record.sampled.iter().chain(&record.ticked) {
+        let mut changing = false;
+        for key in &record.sampled {
+            if let Some(component) = self.components.get_mut(key) {
+                component.sample(now, &mut self.events, &mut self.destroyed);
+                changing |= component.changing();
+            }
+        }
+        for key in &record.ticked {
             if let Some(component) = self.components.get_mut(key) {
                 component.sample(now, &mut self.events, &mut self.destroyed);
             }
+        }
+        if changing {
+            return false;
         }
         for root in &record.met {
             if let Some(removed) = self.destroyed.get_mut(root) {
@@ -369,11 +390,23 @@ impl Animator {
 }
 
 /// Adds a sample to the running recording, if any: a `quiet` one only keeps its component
-/// ticking, and a `playing` one makes the paint unreplayable, so collection stops.
-fn note_sample(recording: &mut Option<AnimationRecord>, key: &str, playing: bool, quiet: bool) {
+/// ticking, a `playing` one makes the paint unreplayable, so collection stops, and a drawn one
+/// that only waits bounds how long the paint holds.
+fn note_sample(
+    recording: &mut Option<AnimationRecord>,
+    key: &str,
+    (playing, hold_ends): (bool, Option<f64>),
+    quiet: bool,
+) {
     let Some(record) = recording.as_mut().filter(|record| !record.playing) else {
         return;
     };
+    if !playing
+        && !quiet
+        && let Some(end) = hold_ends
+    {
+        record.holds_until = Some(record.holds_until.map_or(end, |held| held.min(end)));
+    }
     if playing {
         *record = AnimationRecord {
             playing: true,
@@ -439,6 +472,40 @@ impl Component {
                 .active
                 .iter()
                 .any(|&index| self.instances[index].state == State::Playing)
+    }
+
+    /// Whether a running instance changes what the component writes before its next step ends:
+    /// it plays and does more than wait.
+    fn changing(&self) -> bool {
+        self.playing() && self.hold_ends().is_none()
+    }
+
+    /// When every running instance only waits, the clock value the first wait ends at: until
+    /// then the component writes nothing new.
+    fn hold_ends(&self) -> Option<f64> {
+        if self.destroyed {
+            return None;
+        }
+        let mut ends: Option<f64> = None;
+        for &index in &self.active {
+            let instance = &self.instances[index];
+            if instance.state != State::Playing {
+                continue;
+            }
+            let node = &self.anims.graph.nodes[index];
+            if node.kind != AnimKind::Wait {
+                return None;
+            }
+            // A wait ends once its elapsed time reaches its duration, as `step` counts it.
+            let duration = if node.duration <= 0.0 {
+                0.0
+            } else {
+                node.duration.max(MIN_DURATION)
+            };
+            let end = self.last + f64::from((duration - instance.elapsed).max(0.0));
+            ends = Some(ends.map_or(end, |first| first.min(end)));
+        }
+        ends
     }
 
     /// Resources are ready at the first paint.
@@ -677,6 +744,59 @@ fn flip_step(
 mod tests {
     use super::*;
     use crate::anim::{AnimGraph, Easing};
+
+    /// A wait followed by a fade: `/root` waits `wait` seconds, then fades out over one second.
+    fn wait_then_fade(wait: f64) -> Arc<ControlAnims> {
+        let node = |json: serde_json::Value| AnimNode::parse(json.as_object().unwrap()).unwrap();
+        let mut hold = node(serde_json::json!({"anim_type":"wait","duration":wait}));
+        hold.next = Some(1);
+        let fade = node(serde_json::json!({"anim_type":"alpha","duration":1,"from":1,"to":0}));
+        Arc::new(ControlAnims {
+            key: "/root".into(),
+            graph: AnimGraph {
+                heads: vec![0],
+                nodes: vec![hold, fade],
+            },
+            rest_alpha: 1.0,
+            rest_offset: [0.0; 2],
+            rect: [0.0, 0.0, 10.0, 10.0],
+            anchor: [0.0; 2],
+            born: Some(0.0),
+            clock: None,
+            disable_fast_forward: false,
+            reset_name: None,
+            has_sprite: false,
+            layout_authoritative: true,
+        })
+    }
+
+    #[test]
+    fn a_paint_that_only_waits_holds_until_the_wait_ends_and_replays_until_then() {
+        let anims = wait_then_fade(3.0);
+        let mut animator = Animator::new();
+        animator.record();
+        let first = animator.sample(&anims, 1.0, None);
+        let record = animator.finish_record();
+        assert!(!record.playing(), "a wait draws nothing new");
+        assert_eq!(record.holds_until(), Some(3.0));
+        assert!(animator.can_replay(&record));
+        assert!(animator.replay(&record, 2.5), "still waiting at 2.5 s");
+        assert_eq!(animator.sample(&anims, 2.5, None), first);
+        assert!(!animator.replay(&record, 3.25), "the fade has started");
+        assert!(!animator.can_replay(&record));
+    }
+
+    #[test]
+    fn a_paint_drawn_during_the_fade_is_playing() {
+        let anims = wait_then_fade(3.0);
+        let mut animator = Animator::new();
+        animator.sample(&anims, 1.0, None);
+        animator.record();
+        animator.sample(&anims, 3.5, None);
+        let record = animator.finish_record();
+        assert!(record.playing());
+        assert_eq!(record.holds_until(), None);
+    }
 
     #[test]
     fn entrance_sample_identifies_the_last_write_when_a_chain_yields() {

@@ -134,28 +134,38 @@ fn each_visible_hud_change_paints_once() {
 }
 
 #[test]
-fn a_fading_chat_line_paints_every_frame_until_it_settles() {
+fn a_chat_line_holds_its_paint_while_it_waits_and_paints_while_it_fades() {
     let Some(mut fixture) = Fixture::settled() else {
         eprintln!(
-            "skipping a_fading_chat_line_paints_every_frame_until_it_settles: fixture unavailable; requires installed local carriers (make assets)"
+            "skipping a_chat_line_holds_its_paint_while_it_waits_and_paints_while_it_fades: fixture unavailable; requires installed local carriers (make assets)"
         );
         return;
     };
     fixture.next();
+    let shown = fixture.now;
     let line = SequencedUiEvent {
         local_millis: fixture.now,
         ..chat_line(2, "gg")
     };
     fixture.runtime.apply(&mut fixture.player, line).unwrap();
+    let (_, paints) = fixture.next();
+    assert_eq!(paints[0], 1, "the new chat line paints once");
     for _ in 0..10 {
         let (_, paints) = fixture.next();
         assert_eq!(
-            paints[0], 1,
-            "the visible chat line animates at {}",
+            paints,
+            [0, 0],
+            "the waiting chat line holds its paint at {}",
             fixture.now
         );
     }
-    fixture.now += 12_000;
+    // Every frame through the fade still matches a full paint, and the fade paints.
+    let mut fading = 0;
+    while fixture.now < shown + 12_000 {
+        fixture.now += 50;
+        fading += fixture.step().1[0];
+    }
+    assert!(fading > 1, "the chat line paints while it fades: {fading}");
     fixture.step();
     let (_, paints) = fixture.next();
     assert_eq!(paints, [0, 0], "the faded chat line settles");

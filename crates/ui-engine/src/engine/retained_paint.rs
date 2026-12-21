@@ -127,6 +127,11 @@ impl RetainedPaint {
         })
     }
 
+    /// The clock value the kept paint holds until while an animation it drew only waits.
+    pub fn holds_until(&self) -> Option<f64> {
+        self.last.as_ref()?.animation.holds_until()
+    }
+
     /// Repeats the kept paint's animation bookkeeping at `now` for a frame that is not painted,
     /// as reusing it would; `false` when the paint would now draw differently: a ticked
     /// animation fired an event or destroyed a control.
