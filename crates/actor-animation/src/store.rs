@@ -29,6 +29,52 @@ pub struct ActorAnimationStore {
     pub(super) schedule: schedule::TestSchedule,
 }
 
+/// Borrows one coherent tick pair so admission can precede full snapshot construction.
+#[derive(Clone, Copy)]
+pub struct ActorRigRef<'a> {
+    store: &'a ActorAnimationStore,
+    lifetime: &'a ActorLifetimeId,
+    state: &'a ActorRigState,
+}
+
+impl<'a> ActorRigRef<'a> {
+    /// Identifies the actor whose current and previous poses are borrowed together.
+    pub fn runtime_id(self) -> u64 {
+        self.lifetime.runtime_id
+    }
+
+    /// The borrowed rig's actor lifetime, distinguishing respawns of one runtime ID.
+    pub fn lifetime(self) -> ActorLifetimeId {
+        *self.lifetime
+    }
+
+    /// Whether authored animation must still supply a first pose before a player can draw.
+    pub fn needs_initial_pose(self) -> bool {
+        self.state.needs_initial_pose()
+    }
+
+    /// Tests the borrowed rig without resolving the actor and its lifetime a second time.
+    pub fn samples_rig_scale(self, actor: &dyn AnimatedActor) -> bool {
+        self.runtime_id() == actor.runtime_id()
+            && self.lifetime.spawn_revision == actor.spawn_revision()
+            && self
+                .state
+                .render_frame
+                .as_ref()
+                .is_some_and(|frame| frame.samples_rig_scale(actor))
+    }
+
+    /// The rig's [`PresentationRevision`], without building its snapshot.
+    pub fn presentation_revision(self) -> PresentationRevision {
+        self.store.revision_of(*self.lifetime, self.state)
+    }
+
+    /// Materializes the presentation inputs for this admitted rig.
+    pub fn snapshot(self) -> ActorRigSnapshot<'a> {
+        self.store.snapshot(*self.lifetime, self.state)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PackCatalog {
     /// Rig geometry bindings with pack artwork; players may use session skin artwork instead.
@@ -385,18 +431,33 @@ impl ActorAnimationStore {
 
     /// The rig's [`PresentationRevision`], without building its snapshot.
     pub fn presentation_revision(&self, runtime_id: u64) -> Option<PresentationRevision> {
+        self.rig_with_revision(runtime_id)
+            .map(|(_, revision)| revision)
+    }
+
+    /// Borrows the tick inputs and their lifetime-specific revision in the same lookup.
+    pub(super) fn rig_with_revision(
+        &self,
+        runtime_id: u64,
+    ) -> Option<(&ActorRigState, PresentationRevision)> {
         let lifetime = self.runtime_to_lifetime.get(&runtime_id)?;
         let state = self.rigs.get(lifetime)?;
-        Some(PresentationRevision::new(
-            *lifetime,
+        Some((state, self.revision_of(*lifetime, state)))
+    }
+
+    /// One rig state's revision under this store's catalog.
+    fn revision_of(&self, actor: ActorLifetimeId, state: &ActorRigState) -> PresentationRevision {
+        PresentationRevision::new(
+            actor,
             self.catalog_revision.0,
             state.presentation_revision.0,
-        ))
+        )
     }
 
     pub fn get(&self, runtime_id: u64) -> Option<ActorRigSnapshot<'_>> {
-        let lifetime = *self.runtime_to_lifetime.get(&runtime_id)?;
-        self.snapshot(lifetime, self.rigs.get(&lifetime)?)
+        let lifetime = self.runtime_to_lifetime.get(&runtime_id)?;
+        self.rig_ref(lifetime, self.rigs.get(lifetime)?)
+            .map(ActorRigRef::snapshot)
     }
 
     /// The local actor's full-body pose while the main evaluation drives first-person hands.
@@ -471,9 +532,27 @@ impl ActorAnimationStore {
     }
 
     pub fn snapshots(&self) -> impl Iterator<Item = ActorRigSnapshot<'_>> {
+        self.rig_refs().map(ActorRigRef::snapshot)
+    }
+
+    /// Iterates the same rigs as snapshots, in the same budget order, without copying pose data.
+    pub fn rig_refs(&self) -> impl Iterator<Item = ActorRigRef<'_>> {
         self.rigs
             .iter()
-            .filter_map(|(&lifetime, state)| self.snapshot(lifetime, state))
+            .filter_map(|(lifetime, state)| self.rig_ref(lifetime, state))
+    }
+
+    /// A mismatched tick pair cannot be interpolated.
+    fn rig_ref<'a>(
+        &'a self,
+        lifetime: &'a ActorLifetimeId,
+        state: &'a ActorRigState,
+    ) -> Option<ActorRigRef<'a>> {
+        (state.previous.len() == state.current.len()).then_some(ActorRigRef {
+            store: self,
+            lifetime,
+            state,
+        })
     }
 
     pub const fn stats(&self) -> ActorAnimationStats {
@@ -484,11 +563,8 @@ impl ActorAnimationStore {
         &'a self,
         actor: ActorLifetimeId,
         state: &'a ActorRigState,
-    ) -> Option<ActorRigSnapshot<'a>> {
-        if state.previous.len() != state.current.len() {
-            return None;
-        }
-        Some(ActorRigSnapshot {
+    ) -> ActorRigSnapshot<'a> {
+        ActorRigSnapshot {
             placement_frame: state.placement_frame,
             actor,
             rig: state.rig,
@@ -558,12 +634,8 @@ impl ActorAnimationStore {
             .with_item_context(Some(&state.query_context), state.complete_spear_variables),
             java: state.java.motion,
             java_equipped: state.java.equipped(),
-            presentation_revision: PresentationRevision::new(
-                actor,
-                self.catalog_revision.0,
-                state.presentation_revision.0,
-            ),
-        })
+            presentation_revision: self.revision_of(actor, state),
+        }
     }
 
     pub(super) fn bump_generation(&mut self) {

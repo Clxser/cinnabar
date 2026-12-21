@@ -23,6 +23,7 @@ pub(crate) const LAYER_MAIN_HAND: u8 = 1;
 pub use input::{
     LocalInputCache, local_held_map_ids, local_input, local_input_cached, remote_input,
 };
+pub(crate) use input::{RemoteEquipment, remote_decoration, remote_hand_identifier};
 pub use runtime::{
     ActorEquipmentInput, EquipmentAnimation, EquipmentLayers, EquipmentPresentation, HeldKind,
     JavaGrip, WornItem, java_draws_attachable,
@@ -49,6 +50,11 @@ pub(crate) fn is_elytra_layer(layer: u8) -> bool {
 /// Whether a submission belongs to worn armor rather than a held item or cosmetic.
 pub(crate) fn is_armor_layer(layer: u8) -> bool {
     (display::LAYER_HELMET..=display::LAYER_BOOTS).contains(&layer)
+}
+
+/// The glint clock of an actor layer drawn `partial_tick` past its completed animation tick.
+pub(crate) fn glint_clock_seconds(completed_tick: u64, partial_tick: f32) -> f32 {
+    (completed_tick as f32 + partial_tick) * simulation_clock::TICK_DURATION.as_secs_f32()
 }
 
 /// Converts an armor layer identity to the corresponding equipment-array index.

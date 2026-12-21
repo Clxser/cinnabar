@@ -1,15 +1,23 @@
 //! Expression results and effects retained by a rig's isolated frame scratch.
+pub(crate) use super::observed::FrameGuards;
 use super::*;
 use crate::render_frame::cache::Inputs;
 
 #[derive(Debug)]
 struct Expression {
     pure: Inputs,
-    observed: Option<ObservedInputs>,
+    observed: Option<Box<Observed>>,
     this: u32,
     value: Option<MolangValue>,
-    effects: MolangEffects,
+    /// Whether evaluating this result read a camera query, replayed on each reuse.
     camera_read: bool,
+}
+
+/// Only programs with dynamic queries or side effects need a read and write journal.
+#[derive(Debug)]
+struct Observed {
+    inputs: ObservedInputs,
+    effects: MolangEffects,
 }
 
 #[derive(Debug)]
@@ -28,14 +36,20 @@ impl Expression {
             observed: None,
             this: 0,
             value: None,
-            effects: MolangEffects::default(),
             camera_read: false,
         }
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Expressions(BTreeMap<usize, Occurrences>);
+pub(crate) struct Expressions {
+    /// Stable slot by expression identity, independent of executed branches.
+    slots: BTreeMap<usize, usize>,
+    programs: Vec<(usize, Occurrences)>,
+    /// Each invocation has one hint, bounded by the largest sampled expression stream.
+    order: Vec<usize>,
+    next: usize,
+}
 
 #[cfg(test)]
 thread_local! { static COPY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -63,7 +77,6 @@ impl Expression {
             observed: None,
             this: self.this,
             value: self.value.clone(),
-            effects: self.effects.clone(),
             camera_read: self.camera_read,
         }
     }
@@ -74,15 +87,186 @@ impl Expression {
         self.observed = None;
         self.this = source.this;
         self.value.clone_from(&source.value);
-        self.effects.clone_from(&source.effects);
         self.camera_read = source.camera_read;
     }
 }
 
+#[cfg(test)]
+thread_local! { static INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Counts expression index searches during one test thread's frame replay.
+#[cfg(test)]
+pub(crate) fn take_index_lookups() -> usize {
+    INDEX_LOOKUPS.with(|lookups| lookups.replace(0))
+}
+
+impl MolangVariables {
+    /// A player baseline must come from the sole execution of its setup script.
+    pub(super) fn player_guards(
+        &self,
+        assets: &RuntimeEntityAssets,
+        script: usize,
+        prefix: usize,
+    ) -> Option<FrameGuards> {
+        let cache = self.frame.as_ref()?.cache.as_ref()?;
+        let calls = &cache.programs[*cache.slots.get(&script)?].1;
+        if calls.cursor != 1 {
+            return None;
+        }
+        FrameGuards::player(assets, &calls.entries[0].observed.as_ref()?.inputs, prefix)
+    }
+
+    /// Marks the first expression of the upcoming controller traversal.
+    pub(crate) fn invocation_count(&self) -> Option<usize> {
+        Some(self.frame.as_ref()?.cache.as_ref()?.next)
+    }
+
+    /// Derives dependencies from every program the frozen endpoint just selected.
+    /// A program with live queries or side effects must run on every presentation.
+    pub(crate) fn clip_inputs(
+        &self,
+        start: usize,
+        evaluator: &Evaluator<'_>,
+        budget: &EvalBudget<'_>,
+    ) -> Option<ClipInputs> {
+        let cache = self.frame.as_ref()?.cache.as_ref()?;
+        let mut left = budget.work_left;
+        let mut inputs = Vec::new();
+        for &slot in cache.order.get(start..cache.next)? {
+            let index = cache.programs[slot].0;
+            let expression = evaluator.assets.molang_expressions().get(index)?;
+            left = left.checked_sub(usize::from(expression.op_count))?;
+            let first = expression.first_op as usize;
+            let ops = evaluator
+                .assets
+                .molang_ops()
+                .get(first..first + usize::from(expression.op_count))?;
+            for (pc, op) in ops.iter().enumerate() {
+                let query = match op {
+                    MolangOp::LoadQuery(symbol) => *symbol,
+                    MolangOp::CallQuery(call) => call.symbol,
+                    MolangOp::LoadVariable(symbol) => {
+                        let slot = evaluator.layout.variable_slot(*symbol)?;
+                        inputs.push(ClipInput {
+                            slot,
+                            value: self.variable(slot),
+                            comparison: observed::comparison(&ops[pc + 1..]),
+                        });
+                        continue;
+                    }
+                    MolangOp::StoreVariable(_)
+                    | MolangOp::Coalesce(_)
+                    | MolangOp::ForEachStart(_)
+                    | MolangOp::ForEachNext(_)
+                    | MolangOp::Arrow(_) => return None,
+                    MolangOp::Call(function) if function.is_random() => return None,
+                    _ => continue,
+                };
+                if evaluator
+                    .assets
+                    .molang_query_binding(query)?
+                    .descriptor()
+                    .sampling
+                    != assets::MolangQuerySampling::Tick
+                {
+                    return None;
+                }
+            }
+        }
+        Some(ClipInputs(inputs))
+    }
+
+    /// Borrows the live frame's pre-animation writes only if this endpoint observes
+    /// the same branch, inherited variables, queries and random stream.
+    pub(crate) fn matching_setup(
+        &self,
+        script: usize,
+        evaluator: &Evaluator<'_>,
+        variables: &MolangVariables,
+        budget: &EvalBudget<'_>,
+    ) -> Option<&MolangEffects> {
+        if !crate::render_frame::cache::enabled() {
+            return None;
+        }
+        let cache = self.frame.as_ref()?.cache.as_ref()?;
+        let calls = &cache.programs[*cache.slots.get(&script)?].1;
+        // A program shared with another setup expression can have multiple invocations.
+        if calls.cursor != 1 {
+            return None;
+        }
+        let result = &calls.entries[0];
+        if result.this != 0.0_f32.to_bits() || result.value.is_none() {
+            return None;
+        }
+        let observed = result.observed.as_ref()?;
+        let mut left = budget.work_left;
+        observed
+            .inputs
+            .matches(evaluator, variables, &mut left)?
+            .then_some(&observed.effects)
+    }
+}
+
+#[derive(Debug)]
+struct ClipInput {
+    slot: usize,
+    value: Option<MolangValue>,
+    comparison: Option<(MolangOp, f32)>,
+}
+
+/// Variables consumed by a side-effect-free clip selection at one frozen endpoint.
+#[derive(Debug)]
+pub(crate) struct ClipInputs(Vec<ClipInput>);
+
+impl ClipInputs {
+    /// Preserve every use, since a raw read may coexist with a threshold test.
+    pub(crate) fn matches(&self, variables: &MolangVariables, budget: &EvalBudget<'_>) -> bool {
+        self.0.len() <= budget.work_left
+            && self.0.iter().all(|input| {
+                let value = variables.variable(input.slot);
+                if let Some((op, rhs)) = &input.comparison {
+                    let compare = |v: Option<&MolangValue>| {
+                        arithmetic(op, v.map_or(0., MolangValue::number), *rhs)
+                    };
+                    compare(input.value.as_ref()) == compare(value.as_ref())
+                } else {
+                    observed::same_value(input.value.as_ref(), value.as_ref())
+                }
+            })
+    }
+}
+
 impl Expressions {
+    /// Derives the guards for the prefix executed on this lease. Repeated impure
+    /// expressions can borrow another occurrence's journal, so leave those on replay.
+    pub(crate) fn setup_guards(&self, assets: &RuntimeEntityAssets) -> Option<FrameGuards> {
+        let mut guards = FrameGuards::default();
+        for (_, calls) in &self.programs {
+            if calls.cursor == 0 {
+                continue;
+            }
+            let first = &calls.entries[0];
+            if first.pure.pure() {
+                if !first
+                    .pure
+                    .symbols()
+                    .iter()
+                    .all(|&symbol| FrameGuards::stable(assets, symbol))
+                {
+                    return None;
+                }
+            } else if calls.cursor != 1 || !guards.extend(assets, &first.observed.as_ref()?.inputs)
+            {
+                return None;
+            }
+        }
+        Some(guards)
+    }
+
     /// Rewinds invocation positions while retaining each occurrence's buffers and results.
     pub(crate) fn begin(&mut self) {
-        for occurrences in self.0.values_mut() {
+        self.next = 0;
+        for (_, occurrences) in &mut self.programs {
             occurrences.cursor = 0;
             occurrences.last_used = None;
         }
@@ -96,9 +280,10 @@ impl Expressions {
         for &index in indices {
             #[cfg(test)]
             COPY_WORK.with(|work| work.set(work.get() + 1));
-            let Some(occurrences) = self.0.get(&index) else {
+            let Some(&slot) = self.slots.get(&index) else {
                 return false;
             };
+            let occurrences = &self.programs[slot].1;
             let Some(ran) = occurrences.entries.get(..occurrences.cursor) else {
                 return false;
             };
@@ -127,12 +312,13 @@ impl Expressions {
     /// Leaves exactly the results a read that produced `slots` leaves, keeping later occurrences.
     pub(crate) fn restore(&mut self, slots: &ExpressionSlots) {
         for (index, direct_read, copies) in &slots.0 {
-            let occurrences = self.0.entry(*index).or_insert_with(|| Occurrences {
+            let slot = self.find_slot(*index, || Occurrences {
                 entries: Vec::new(),
                 cursor: 0,
                 last_used: None,
                 direct_read: *direct_read,
             });
+            let occurrences = &mut self.programs[slot].1;
             for (slot, copy) in copies.iter().enumerate() {
                 match occurrences.entries.get_mut(slot) {
                     Some(entry) => entry.assign(copy),
@@ -140,6 +326,38 @@ impl Expressions {
                 }
             }
         }
+    }
+
+    /// Allocate a program only on its first use, including visibility restores.
+    fn find_slot(&mut self, index: usize, create: impl FnOnce() -> Occurrences) -> usize {
+        #[cfg(test)]
+        INDEX_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        *self.slots.entry(index).or_insert_with(|| {
+            let slot = self.programs.len();
+            self.programs.push((index, create()));
+            slot
+        })
+    }
+
+    /// Replay the previous invocation order, checking identity before every reuse.
+    /// Changed branches repair their own slots without disturbing earlier occurrences.
+    fn program(&mut self, index: usize, create: impl FnOnce() -> Occurrences) -> &mut Occurrences {
+        let at = self.next;
+        self.next += 1;
+        let slot = if let Some(&slot) = self.order.get(at)
+            && self.programs[slot].0 == index
+        {
+            slot
+        } else {
+            let slot = self.find_slot(index, create);
+            if let Some(old) = self.order.get_mut(at) {
+                *old = slot;
+            } else {
+                self.order.push(slot);
+            }
+            slot
+        };
+        &mut self.programs[slot].1
     }
 
     /// Validates executed reads and replays writes and random draws on a cache hit.
@@ -152,7 +370,7 @@ impl Expressions {
         budget: &mut EvalBudget<'_>,
     ) -> Result<MolangValue, EvalError> {
         variables.clear_temporaries();
-        let occurrences = self.0.entry(index).or_insert_with(|| Occurrences {
+        let occurrences = self.program(index, || Occurrences {
             direct_read: evaluator
                 .assets
                 .molang_expressions()
@@ -199,9 +417,10 @@ impl Expressions {
         };
         let unchanged = if cached.pure.pure() {
             cached.pure.update(&validator, variables, budget)
-        } else if let Some(inputs) = &cached.observed {
+        } else if let Some(observed) = &cached.observed {
             let mut validation = budget.work_left;
-            inputs
+            observed
+                .inputs
                 .matches(&validator, variables, &mut validation)
                 .unwrap_or(false)
         } else {
@@ -211,7 +430,9 @@ impl Expressions {
             && cached.this == this.to_bits()
             && let Some(value) = &cached.value
         {
-            cached.effects.apply(variables)?;
+            if let Some(observed) = &cached.observed {
+                observed.effects.apply(variables)?;
+            }
             replay(cached.camera_read);
             occurrences.last_used = Some(slot);
             return Ok(value.clone());
@@ -231,14 +452,15 @@ impl Expressions {
                 return Ok(value.clone());
             }
             if !cached.pure.pure()
-                && let Some(inputs) = &previous.observed
+                && let Some(observed) = &previous.observed
             {
                 let mut validation = budget.work_left;
-                if inputs
+                if observed
+                    .inputs
                     .matches(&validator, variables, &mut validation)
                     .unwrap_or(false)
                 {
-                    previous.effects.apply(variables)?;
+                    observed.effects.apply(variables)?;
                     replay(previous.camera_read);
                     return Ok(value.clone());
                 }
@@ -266,11 +488,17 @@ impl Expressions {
         let result = if cached.pure.pure() {
             tracked.run_observed(index, variables, this, budget, None)
         } else {
-            let mut inputs = ObservedInputs::new(variables);
+            let observed = cached.observed.get_or_insert_with(|| {
+                Box::new(Observed {
+                    inputs: ObservedInputs::new(variables),
+                    effects: MolangEffects::default(),
+                })
+            });
+            observed.inputs.begin_frame(variables);
             let capture = variables.begin_effects();
-            let result = tracked.run_observed(index, variables, this, budget, Some(&mut inputs));
-            cached.effects = variables.finish_effects(capture);
-            cached.observed = Some(inputs);
+            let result =
+                tracked.run_observed(index, variables, this, budget, Some(&mut observed.inputs));
+            variables.finish_effects_into(capture, &mut observed.effects);
             result
         };
         cached.camera_read = camera_read.get();

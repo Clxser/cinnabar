@@ -59,9 +59,9 @@ impl ActorAnimationStore {
         admit: impl Fn(&A) -> bool,
     ) -> bool {
         self.rigs.iter().any(|(lifetime, state)| {
-            actors.get(&lifetime.runtime_id).is_some_and(|actor| {
-                admit(actor)
-                    && initially_admitted(
+            state.needs_initial_pose()
+                && actors.get(&lifetime.runtime_id).is_some_and(|actor| {
+                    initially_admitted(
                         state,
                         actor,
                         view,
@@ -69,8 +69,8 @@ impl ActorAnimationStore {
                         self.completed_tick,
                         self.assets.as_deref(),
                         self.pack.as_ref(),
-                    )
-            })
+                    ) && admit(actor)
+                })
         })
     }
 
@@ -121,6 +121,7 @@ impl ActorAnimationStore {
             rigs.iter_mut_where(|lifetime, state| {
                 Some(*lifetime) == local
                     || (initialize_new
+                        && state.needs_initial_pose()
                         && actors.get(&lifetime.runtime_id).is_some_and(|actor| {
                             initially_admitted(
                                 state,
@@ -277,7 +278,7 @@ impl ActorAnimationStore {
                     if job.evaluates() && world_left > 0 {
                         job.outcome = Some(evaluate_job(job, catalogs.view(), &mut world_left));
                     }
-                    ledger.apply(job);
+                    ledger.apply_last(job);
                 }
                 next = end;
                 continue;
@@ -287,7 +288,7 @@ impl ActorAnimationStore {
                 if let Some(outcome) = &job.outcome {
                     world_left = world_left.saturating_sub(outcome.used);
                 }
-                ledger.apply(job);
+                ledger.apply_last(job);
             }
             next = end;
         }
@@ -357,7 +358,14 @@ impl TickJob<'_> {
     }
 }
 
-/// Selects only unresolved poses that the current animation view can admit.
+impl ActorRigState {
+    /// A geometry-only fallback already has a usable rest pose.
+    pub(super) fn needs_initial_pose(&self) -> bool {
+        !self.initialized && self.fallback != EntityRigFallback::GeometryOnly
+    }
+}
+
+/// Tests an unresolved pose against the current animation view.
 fn initially_admitted(
     state: &ActorRigState,
     actor: &dyn AnimatedActor,
@@ -425,8 +433,12 @@ fn culled(
         }
     }
     let bounds = crate::actor_culling_bounds(bounds, actor, scale);
-    !view.admits(actor.position(), scale, player, bounds)
-        && !view.admits(actor.previous_position(), scale, player, bounds)
+    let position = actor.position();
+    if view.admits(position, scale, player, bounds) {
+        return false;
+    }
+    let previous = actor.previous_position();
+    previous == position || !view.admits(previous, scale, player, bounds)
 }
 
 /// Returning rigs' warm-ups spend at most this fraction of the tick's remaining world budget.
@@ -671,7 +683,7 @@ fn evaluate_job(
         None,
     );
     if catalogs.exempt == Some(actor.runtime_id()) {
-        let ui_context = ActorTickContext {
+        let mut hud_context = ActorTickContext {
             is_local_first_person: false,
             is_in_ui: true,
             ..context.clone()
@@ -681,24 +693,20 @@ fn evaluate_job(
             layout,
             state,
             actor,
-            &ui_context,
+            &hud_context,
             catalogs.tick,
             &mut budget,
             !job.refresh_view,
         );
         // HUD paper dolls share the level view, unlike actors drawn inside a menu.
-        let paper_doll_context = ActorTickContext {
-            is_local_first_person: false,
-            is_in_ui: false,
-            is_paperdoll: true,
-            ..context.clone()
-        };
+        hud_context.is_in_ui = false;
+        hud_context.is_paperdoll = true;
         hud::evaluate(
             assets,
             layout,
             state,
             actor,
-            &paper_doll_context,
+            &hud_context,
             catalogs.tick,
             &mut budget,
             !job.refresh_view,
@@ -748,9 +756,22 @@ impl Ledger<'_> {
         self.starved.get_or_insert(lifetime);
     }
 
+    /// Settles a job whose context a later pass of this tick reads again.
     fn apply(&mut self, job: &mut TickJob<'_>) {
+        job.state.query_context.clone_from(&job.context);
+        self.settle(job);
+    }
+
+    /// Settles a job in its final pass, moving its context into the rig instead of copying it.
+    /// The job keeps the rig's previous context, which nothing reads afterwards.
+    fn apply_last(&mut self, job: &mut TickJob<'_>) {
+        self.settle(job);
+        std::mem::swap(&mut job.state.query_context, &mut job.context);
+    }
+
+    /// Advances the rig and store counters for one job; never reads `query_context`.
+    fn settle(&mut self, job: &mut TickJob<'_>) {
         let state = &mut *job.state;
-        state.query_context.clone_from(&job.context);
         match job.step {
             Step::Hold => {}
             Step::GeometryOnly => {

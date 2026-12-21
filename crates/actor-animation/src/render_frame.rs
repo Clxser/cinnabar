@@ -9,6 +9,7 @@ mod composition;
 mod layers;
 pub(super) mod motion_endpoint;
 pub(super) mod motion_sampling;
+mod prepared;
 mod retained;
 mod rotation;
 pub(super) mod sampling;
@@ -29,6 +30,13 @@ pub struct ActorRenderLayers<'a> {
     pub held_item_scale: Option<f32>,
     /// The head's own angles this frame's body poses from, when its renderer reads them.
     pub head_rotation: Option<HeadRotation>,
+}
+
+/// One independently owned body in a frame batch. Only its own output may be updated
+/// here. Consumers publish those outputs in submission order after sampling returns.
+pub trait FrameBody: Send {
+    fn runtime_id(&self) -> u64;
+    fn apply_layers(&mut self, layers: &ActorRenderLayers<'_>);
 }
 
 /// A bounded render-layer evaluation frame, borrowing tick-owned actor and rig state.
@@ -66,7 +74,8 @@ impl<'a> ActorRenderFrame<'a> {
         }
     }
 
-    fn samples_rig_scale(&self, runtime_id: u64) -> bool {
+    /// Whether this candidate must sample its frame before the first bounds check.
+    pub fn samples_rig_scale(&self, runtime_id: u64) -> bool {
         self.actors
             .animated_actor(runtime_id)
             .is_some_and(|actor| self.store.samples_rig_scale(actor))
@@ -142,7 +151,9 @@ impl<'a> ActorRenderFrame<'a> {
         )
     }
 
-    fn cached_layers(&mut self, runtime_id: u64) -> Option<&ActorRenderLayers<'a>> {
+    /// Samples once and lends the result until the next mutable frame access. Read-only
+    /// consumers can inspect owned poses and persona layers without copying them.
+    pub fn cached_layers(&mut self, runtime_id: u64) -> Option<&ActorRenderLayers<'a>> {
         self.cached_layers_for(runtime_id, layers::Request::Layers)
     }
 
@@ -249,14 +260,28 @@ impl<'a> ActorRenderFrame<'a> {
     /// Samples rigs that can pass behind terrain and retains their frame layers for drawing.
     /// Ordinary materials do not spend the shared frame budget during occlusion checks.
     pub fn has_occlusion_bypass_material(&mut self, runtime_id: u64) -> bool {
-        self.may_use_occlusion_bypass_material(runtime_id)
-            && self.cached_layers(runtime_id).is_some_and(|layers| {
-                layers.render.iter().any(|layer| {
-                    layer
-                        .render_state
-                        .is_some_and(|raster| raster.may_pass_behind_terrain())
-                })
+        self.occlusion_bypass_after(runtime_id, |_| {})
+    }
+
+    /// Completes earlier requests only when a material lookup could spend the frame budget.
+    pub fn occlusion_bypass_after(
+        &mut self,
+        runtime_id: u64,
+        before_sample: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !self.may_use_occlusion_bypass_material(runtime_id) {
+            return false;
+        }
+        if !self.sampled_layers.contains_key(&runtime_id) {
+            before_sample(self);
+        }
+        self.cached_layers(runtime_id).is_some_and(|layers| {
+            layers.render.iter().any(|layer| {
+                layer
+                    .render_state
+                    .is_some_and(|raster| raster.may_pass_behind_terrain())
             })
+        })
     }
 
     /// Shares the frame's visibility without copying its pose or texture layers.
@@ -313,10 +338,12 @@ pub(super) struct FrameState {
 #[derive(Debug, Default)]
 pub(crate) struct FrameSamplingCache {
     variables: evaluation::variables::frame::FrameVariables,
-    previous: evaluation::variables::frame::FrameVariables,
-    current: evaluation::variables::frame::FrameVariables,
+    previous: motion_endpoint::Scratch,
+    current: motion_endpoint::Scratch,
     layers: render::cache::RenderCache,
     compositions: composition::Compositions,
+    prepared: Option<Box<prepared::Setup>>,
+    player: Option<Box<evaluation::player::Setup>>,
     retained: Option<retained::Sample>,
     visibility: Option<visibility::Plan>,
 }
@@ -332,6 +359,12 @@ impl FrameSamplingCache {
         self.variables.rebase(current);
         self.current.rebase(current);
         self.previous.rebase(previous);
+        if let Some(player) = &mut self.player {
+            player.invalidate();
+        }
+        if let Some(setup) = &mut self.prepared {
+            setup.invalidate();
+        }
         if let Some(sampling) = sampling {
             if let Some(retained) = &mut self.retained {
                 retained.rebase(sampling.frame_queries());
@@ -343,15 +376,14 @@ impl FrameSamplingCache {
 }
 
 impl FrameState {
-    fn samples_rig_scale(&self, actor: &dyn AnimatedActor) -> bool {
-        (self.needs_swell_sampling(actor)
-            || self.needs_rotation_sampling()
-            || self.needs_walk_sampling())
-            && self
-                .motion
-                .sampling
-                .as_ref()
-                .is_some_and(|sampling| sampling.samples_rig_scale())
+    pub(super) fn samples_rig_scale(&self, actor: &dyn AnimatedActor) -> bool {
+        self.motion
+            .sampling
+            .as_ref()
+            .is_some_and(|sampling| sampling.samples_rig_scale())
+            && (self.needs_swell_sampling(actor)
+                || self.needs_rotation_sampling()
+                || self.needs_walk_sampling())
     }
 
     fn needs_swell_sampling(&self, actor: &dyn AnimatedActor) -> bool {
@@ -398,7 +430,14 @@ impl FrameState {
     }
 
     pub(super) fn hold_motion(&mut self) {
-        self.cache.get_mut().unwrap().retained = None;
+        let cache = self.cache.get_mut().unwrap();
+        cache.retained = None;
+        if let Some(player) = &mut cache.player {
+            player.invalidate();
+        }
+        if let Some(setup) = &mut cache.prepared {
+            setup.invalidate();
+        }
         self.previous_rotation = self.motion.input;
         self.previous_walk = self.motion.input;
         self.swelling[0] = self.swelling[1];

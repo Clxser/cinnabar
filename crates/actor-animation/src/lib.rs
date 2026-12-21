@@ -59,7 +59,7 @@ use state::{
     EvaluatedState, OperandStack, RuntimeBone, molang_tick_budget,
 };
 mod store;
-pub use store::ActorAnimationStore;
+pub use store::{ActorAnimationStore, ActorRigRef};
 use store::{PackCatalog, PoseStep, model_scale};
 
 mod attachable;
@@ -87,7 +87,7 @@ pub use particles::{ActorParticleController, ActorParticleQueries};
 mod query;
 mod render;
 mod render_frame;
-pub use render_frame::{ActorRenderFrame, ActorRenderLayers};
+pub use render_frame::{ActorRenderFrame, ActorRenderLayers, FrameBody};
 mod brandish;
 mod brush;
 mod replay;

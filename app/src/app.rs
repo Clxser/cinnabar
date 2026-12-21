@@ -599,7 +599,7 @@ pub fn run(args: args::ClientArgs) -> Result<()> {
         .init_resource::<crate::present_mode::DisplayRefresh>()
         .add_systems(First, crate::frame_pacing::track_display_refresh)
         .add_systems(Last, crate::frame_pacing::update_frame_pacing);
-    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[cfg(any(target_os = "macos", target_os = "android", windows))]
     crate::thread_budget::ThreadBudget::configure_frame_threads(&mut app);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     crate::frame_pacing::display_link::install(&mut app);
@@ -771,6 +771,10 @@ pub fn run(args: args::ClientArgs) -> Result<()> {
                 .after(arm_shutdown_watchdog),
         );
         render::install_main_phase_spans(&mut app);
+        if stage_profile_enabled {
+            crate::runtime::frame_profile::install_gameplay_spans(&mut app);
+            render::install_frame_detail(&mut app);
+        }
     }
     app.add_plugins((
         ActorRenderPlugin,

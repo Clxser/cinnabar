@@ -4,7 +4,8 @@ use super::*;
 /// Authoritative variables pay only for a pointer; frame-only state lives with its scratch copy.
 #[derive(Debug, Default)]
 pub(crate) struct ScratchState {
-    pub(crate) cache: Option<crate::evaluation::frame_cache::Expressions>,
+    // Each invocation temporarily lends the cache to the evaluator. Move just its pointer.
+    pub(crate) cache: Option<Box<crate::evaluation::frame_cache::Expressions>>,
     pub(super) undo: Option<Vec<(Place, Option<MolangValue>)>>,
 }
 
@@ -13,6 +14,15 @@ pub(crate) struct ScratchState {
 pub(crate) struct FrameVariables(Vec<MolangVariables>);
 
 impl FrameVariables {
+    /// Installs a prepared baseline, retaining the lease's buffers and pose expression cache.
+    pub(crate) fn seed(&mut self, source: &MolangVariables) {
+        if self.0.is_empty() {
+            self.0.push(source.clone());
+        } else {
+            self.rebase(source);
+        }
+    }
+
     /// Replaces a tick baseline while retaining scratch allocations and expression plans.
     pub(crate) fn rebase(&mut self, source: &MolangVariables) {
         for variables in &mut self.0 {
@@ -24,14 +34,14 @@ impl FrameVariables {
 
     /// The expression results the next lease starts from.
     pub(crate) fn expressions(&self) -> Option<&crate::evaluation::frame_cache::Expressions> {
-        self.0.last()?.frame.as_ref()?.cache.as_ref()
+        self.0.last()?.frame.as_ref()?.cache.as_deref()
     }
 
     /// Mutable access to the expression results the next lease starts from.
     pub(crate) fn expressions_mut(
         &mut self,
     ) -> Option<&mut crate::evaluation::frame_cache::Expressions> {
-        self.0.last_mut()?.frame.as_mut()?.cache.as_mut()
+        self.0.last_mut()?.frame.as_mut()?.cache.as_deref_mut()
     }
 
     /// Seeds storage from a tick baseline, then restores only writes between samples.
@@ -57,6 +67,33 @@ pub(crate) struct FrameVariableLease<'a> {
 }
 
 impl FrameVariableLease<'_> {
+    /// Keep the completed setup as this private lease pool's baseline. Later writes
+    /// still roll back on drop, including when a downstream expression fails.
+    pub(crate) fn retain_setup(&mut self) {
+        self.clear_temporaries();
+        self.variables
+            .frame
+            .as_mut()
+            .unwrap()
+            .undo
+            .as_mut()
+            .unwrap()
+            .clear();
+    }
+
+    /// Checks the programs executed since this scratch copy was leased.
+    pub(crate) fn setup_guards(
+        &self,
+        assets: &RuntimeEntityAssets,
+    ) -> Option<crate::evaluation::frame_cache::FrameGuards> {
+        self.variables
+            .frame
+            .as_ref()?
+            .cache
+            .as_ref()?
+            .setup_guards(assets)
+    }
+
     /// Runs changing setup scripts directly, retaining scratch buffers without read/effect journals.
     pub(crate) fn without_expression_cache<T>(
         &mut self,

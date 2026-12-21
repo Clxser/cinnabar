@@ -6,8 +6,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// Small chunks keep eight-body batches useful on both two- and four-thread pools.
-const CHUNK_SAMPLES: usize = 2;
+/// Each lane starts with a pair, then takes single actors to balance the tail.
+pub(super) const CHUNK_SAMPLES: usize = 2;
 
 /// Includes queued callbacks, so a busy pool cannot accumulate helpers across frames.
 static HELPERS: AtomicUsize = AtomicUsize::new(0);
@@ -34,14 +34,14 @@ impl Drop for Permit {
 }
 
 struct Claims {
-    next: usize,
     open: bool,
+    /// Admitted lanes retain their borrow while claiming more work.
     busy: usize,
     panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 struct Inputs {
-    samples: *mut Sample<'static>,
+    samples: *mut Sample<'static, 'static>,
     frame: *const ActorRenderFrame<'static>,
 }
 
@@ -52,6 +52,7 @@ unsafe impl Send for Inputs {}
 unsafe impl Sync for Inputs {}
 
 struct Board {
+    next: AtomicUsize,
     claims: Mutex<Claims>,
     settled: Condvar,
     inputs: Inputs,
@@ -59,28 +60,28 @@ struct Board {
 }
 
 /// Keeps borrowed inputs alive through normal completion and caller-side unwinding.
-struct Borrow<'s, 'a> {
+struct Borrow<'s, 'a, 'body> {
     board: Arc<Board>,
-    inputs: PhantomData<(&'s mut [Sample<'a>], &'s ActorRenderFrame<'a>)>,
+    inputs: PhantomData<(&'s mut [Sample<'a, 'body>], &'s ActorRenderFrame<'a>)>,
 }
 
-impl Drop for Borrow<'_, '_> {
+impl Drop for Borrow<'_, '_, '_> {
     /// Seals queued callbacks and waits only for chunks that were already claimed.
     fn drop(&mut self) {
         self.board.close();
     }
 }
 
-impl<'s, 'a> Borrow<'s, 'a> {
+impl<'s, 'a, 'body> Borrow<'s, 'a, 'body> {
     /// Borrows the inputs until every active chunk settles, even if the caller unwinds.
-    fn new(samples: &'s mut [Sample<'a>], frame: &'s ActorRenderFrame<'a>) -> Self {
+    fn new(samples: &'s mut [Sample<'a, 'body>], frame: &'s ActorRenderFrame<'a>) -> Self {
         // Keep the ordinary worker trait requirements despite the erased pointers.
         let _: &dyn Send = &samples;
         let _: &dyn Sync = frame;
         Self {
             board: Arc::new(Board {
+                next: AtomicUsize::new(0),
                 claims: Mutex::new(Claims {
-                    next: 0,
                     open: true,
                     busy: 0,
                     panic: None,
@@ -108,45 +109,62 @@ impl Board {
         self.help_with(sample_one);
     }
 
-    /// Settles each claim after evaluation and panic cleanup, before releasing its borrow.
-    fn help_with(&self, evaluate: impl Fn(&mut Sample<'static>, &ActorRenderFrame<'static>)) {
-        loop {
-            let chunk = {
-                let mut claims = self.lock();
-                if !claims.open || claims.next == self.len {
-                    return;
-                }
-                let start = claims.next;
-                claims.next = self.len.min(start + CHUNK_SAMPLES);
-                claims.busy += 1;
-                start..claims.next
-            };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: the claim was acquired while open. Borrow keeps the frame and every
-                // sample alive until this chunk finishes, and no other chunk aliases its samples.
-                let frame = unsafe { &*self.inputs.frame };
-                for index in chunk {
-                    // SAFETY: this sample belongs exclusively to the current chunk's claim.
-                    let sample = unsafe { &mut *self.inputs.samples.add(index) };
-                    evaluate(sample, frame);
-                }
-            }));
-            let mut claims = self.lock();
-            claims.busy -= 1;
-            if let Err(panic) = result {
-                claims.panic.get_or_insert(panic);
-                claims.open = false;
-            }
-            if claims.busy == 0 {
-                self.settled.notify_all();
-            }
+    /// The mutex admits and retires lanes. Inside a lane the cursor only assigns unique
+    /// indices, so relaxed ordering suffices. The final unlock publishes all sample writes.
+    fn help_with(
+        &self,
+        evaluate: impl Fn(&mut Sample<'static, 'static>, &ActorRenderFrame<'static>),
+    ) {
+        if self.next.load(Ordering::Relaxed) >= self.len {
+            return;
         }
+        let start = {
+            let mut claims = self.lock();
+            if !claims.open {
+                return;
+            }
+            let start = self.next.fetch_add(CHUNK_SAMPLES, Ordering::Relaxed);
+            if start >= self.len {
+                return;
+            }
+            claims.busy += 1;
+            start
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: admission pins the shared frame until this lane retires.
+            let frame = unsafe { &*self.inputs.frame };
+            let extra = std::iter::from_fn(|| {
+                let index = self.next.fetch_add(1, Ordering::Relaxed);
+                (index < self.len).then_some(index)
+            });
+            for index in (start..self.len.min(start + CHUNK_SAMPLES)).chain(extra) {
+                // SAFETY: the cursor assigns each index once. Borrow keeps the sample and
+                // its optional mutable body alive until this lane retires.
+                let sample = unsafe { &mut *self.inputs.samples.add(index) };
+                evaluate(sample, frame);
+            }
+        }));
+        let mut claims = self.lock();
+        claims.busy -= 1;
+        if let Err(panic) = result {
+            self.seal(&mut claims);
+            claims.panic.get_or_insert(panic);
+        }
+        if !claims.open && claims.busy == 0 {
+            self.settled.notify_one();
+        }
+    }
+
+    /// Rejects late callbacks and stops admitted lanes after their current claim.
+    fn seal(&self, claims: &mut Claims) {
+        claims.open = false;
+        self.next.store(self.len, Ordering::Relaxed);
     }
 
     /// Prevents late helpers from touching inputs and joins only chunks already in progress.
     fn close(&self) {
         let mut claims = self.lock();
-        claims.open = false;
+        self.seal(&mut claims);
         while claims.busy != 0 {
             claims = self
                 .settled
@@ -157,35 +175,41 @@ impl Board {
 }
 
 /// Runs a sample with its reserved allowance, leaving budget publication to the ordered caller.
-fn sample_one<'a>(sample: &mut Sample<'a>, frame: &ActorRenderFrame<'a>) {
-    let allowance = frame.sample_budget(sample.id);
+fn sample_one<'a>(sample: &mut Sample<'a, '_>, frame: &ActorRenderFrame<'a>) {
+    let allowance = sample.allowance;
     let mut left = allowance;
-    sample.layers = ActorRenderFrame::sample(
-        frame.store,
-        frame.actors,
-        (frame.camera_rotation, frame.camera_position, frame.alpha),
-        sample.id,
+    sample.layers = frame.store.render_layers_reusing(
+        sample.actor,
+        frame.alpha,
+        frame.camera_rotation,
+        frame.camera_position,
         &mut left,
+        true,
         sample.request,
+        &mut Vec::new(),
     );
     sample.used = allowance - left;
+    if let (Some(body), Some(layers)) = (&mut sample.body, &sample.layers) {
+        body.apply_layers(layers);
+    }
 }
 
 /// Lets the caller finish all unclaimed work even when every shared worker is occupied.
-pub(super) fn sample<'a>(samples: &mut [Sample<'a>], frame: &ActorRenderFrame<'a>) {
-    let helpers = rayon::current_num_threads()
-        .saturating_sub(1)
-        .min(samples.len().div_ceil(CHUNK_SAMPLES).saturating_sub(1));
-    let permits: Vec<_> = (0..helpers).map_while(|_| Permit::take(helpers)).collect();
-    if permits.is_empty() {
+pub(super) fn sample<'a>(
+    samples: &mut [Sample<'a, '_>],
+    frame: &ActorRenderFrame<'a>,
+    helpers: usize,
+) {
+    let Some(first) = Permit::take(helpers) else {
         for sample in samples {
             sample_one(sample, frame);
         }
         return;
-    }
+    };
     let borrow = Borrow::new(samples, frame);
     let board = Arc::clone(&borrow.board);
-    for permit in permits {
+    let additional = (1..helpers).map_while(|_| Permit::take(helpers));
+    for permit in std::iter::once(first).chain(additional) {
         let board = Arc::clone(&board);
         rayon::spawn(move || {
             let _permit = permit;

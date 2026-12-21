@@ -251,7 +251,7 @@ fn spawn(id: u64, kind: ActorKind, position: [f32; 3]) -> ActorSpawnEvent {
 }
 
 /// Looks forward from eye height through a symmetric right-handed camera frustum.
-fn view() -> render_model::ActorCullView {
+pub(super) fn view() -> render_model::ActorCullView {
     render_model::ActorCullView {
         camera_position: Vec3::Y,
         clip_from_world: glam::camera::rh::proj::directx::perspective_infinite_reverse(
@@ -264,7 +264,7 @@ fn view() -> render_model::ActorCullView {
 }
 
 /// Samples only remote bodies, leaving local hand and movement ownership untouched.
-fn input() -> ActorFrameInput {
+pub(super) fn input() -> ActorFrameInput {
     ActorFrameInput {
         cosmetics: Vec::new(),
         local_feed: None,
@@ -282,8 +282,10 @@ fn input() -> ActorFrameInput {
 
 #[derive(Default)]
 struct Caches {
+    profiler: Option<render_scene::RuntimeStageProfiler>,
     coverage: Vec<u64>,
     occluded: bool,
+    java_mode: bool,
     poses: PoseConversions,
     java_poses: java::PoseScratch,
     native_pose: hand::NativePoseCache,
@@ -326,7 +328,7 @@ impl Caches {
                 bodies::PoseView {
                     partial_tick: alpha,
                     first_person: true,
-                    java_mode: false,
+                    java_mode: self.java_mode,
                     combat_visuals: Default::default(),
                     sampling_camera: Some(([0.0; 2], Vec3::Y.to_array())),
                     aspect: 1.0,
@@ -335,6 +337,7 @@ impl Caches {
             ),
             artwork,
             bodies::BodyCaches {
+                profiler: self.profiler.as_ref(),
                 coverage: &self.coverage,
                 camera_subject: None,
                 poses: &mut self.poses,
@@ -343,6 +346,8 @@ impl Caches {
                 skin_rigs: &mut self.skin_rigs,
                 equipment: None,
                 scratch: &mut self.scratch,
+                crowd_mode: bodies::CrowdMode::Exact,
+                retained: &mut Default::default(),
             },
             |_, _, _, _| self.occluded,
             &mut geometries,
@@ -416,6 +421,45 @@ fn assert_player_capacity(custom_model: bool, offscreen: usize) {
         assert_eq!(built.manifest.len(), 1);
         assert_eq!(built.manifest[0].identity.runtime_id, visible);
     }
+}
+
+#[test]
+fn unseen_player_skips_pose_conversion_until_the_camera_turns() {
+    let (assets, artwork) = catalog(None, true, "Geometry.default");
+    let mut stream = new_stream(&assets, 2);
+    stream.set_actor_animation_view(Some(actor_animation::ActorAnimationView {
+        planes: [[0.0, 0.0, 1.0, 0.0]; 6],
+        camera: Vec3::Y.to_array(),
+        player_distance: render_model::MAX_ACTOR_RENDER_DISTANCE_BLOCKS,
+        entity_radius: render_model::ACTOR_CANDIDATE_RADIUS_BLOCKS,
+    }));
+    stream
+        .submit(
+            1,
+            WorldEvent::Actor(ActorEvent::Spawn(spawn(
+                1,
+                ActorKind::Player {
+                    uuid: [1; 16],
+                    username: "fixture".into(),
+                },
+                [0.0, 0.0, -5.0],
+            ))),
+        )
+        .unwrap();
+    stream.advance_actor_interpolation_frame(0);
+    let mut caches = Caches::default();
+    let (bodies, _) = caches.sample(&stream, &artwork, 0.5);
+    assert!(bodies.remotes.is_empty());
+    assert_eq!(bodies.unrigged_actors, 0);
+    assert_eq!(bodies.occlusion.candidates, 1);
+    assert_eq!(caches.poses.presentation_builds(), 0);
+    drop(bodies);
+
+    stream.set_actor_animation_view(None);
+    stream.advance_actor_interpolation_frame(0);
+    let (bodies, _) = caches.sample(&stream, &artwork, 0.5);
+    assert_eq!(bodies.remotes.len(), 1);
+    assert_eq!(caches.poses.presentation_builds(), 1);
 }
 
 #[test]
@@ -552,6 +596,47 @@ fn selected_geometry_keeps_empty_layer_base_fallback_and_unknown_bounds() {
     );
 }
 
+#[test]
+fn zero_scale_entities_build_no_body_presentation() {
+    let (assets, artwork) = catalog(None, true, "Geometry.default");
+    let mut stream = new_stream(&assets, 2);
+    for (sequence, (id, scale)) in [(1, 0.0), (3, 1.0)].into_iter().enumerate() {
+        let mut event = spawn(
+            id,
+            ActorKind::Entity {
+                identifier: "minecraft:creeper".into(),
+            },
+            [0.0, 0.0, -5.0],
+        );
+        event.metadata = Arc::from([protocol::ActorMetadata {
+            key: protocol_ids::ActorDataKey::Scale.wire_value(),
+            value: protocol::ActorMetadataValue::Float(scale),
+        }]);
+        stream
+            .submit(
+                sequence as u64 + 1,
+                WorldEvent::Actor(ActorEvent::Spawn(event)),
+            )
+            .unwrap();
+    }
+    stream.advance_actor_interpolation_frame(3);
+    let mut caches = Caches::default();
+    for _ in 0..2 {
+        let (sampled, _) = caches.sample(&stream, &artwork, 0.5);
+        let drawn: Vec<_> = sampled
+            .remotes
+            .iter()
+            .map(|body| body.submission.input.identity.runtime_id)
+            .collect();
+        assert_eq!(drawn, [3]);
+    }
+    assert_eq!(
+        caches.poses.presentation_builds(),
+        1,
+        "only the visible body converts its tick pose"
+    );
+}
+
 /// Gives the animated face an independent box that extends beyond the narrow body.
 fn persona_skin() -> protocol::PlayerSkin {
     let protocol::PlayerSkin::Standard(mut skin) = skin(1, true) else {
@@ -613,22 +698,25 @@ fn selected_persona_geometry_is_admitted_before_skin_registration() {
         let mut batch =
             select_actor_presentations(sampled.local_runtime_id, false, None, sampled.remotes);
         let mut layers = crate::presentation::skin_layers::ActorLayerCache::default();
+        let reads = std::cell::Cell::new(0);
         let _ = layers.apply(
             &mut batch,
             &artwork,
             |id| {
+                reads.set(reads.get() + 1);
                 let rig = stream.authority().actor_rig(id)?;
                 Some(emote_geometry::skin_layer_snapshot(
                     rig,
                     None,
                     None,
-                    sampled.remote_skin_layers.get(&id).map(AsRef::as_ref),
+                    sampled.remote_skin_layers.get(&id)?.as_deref(),
                 ))
             },
             &mut caches.skin_rigs,
             |geometry| geometries.push(geometry),
             |_, _| None,
         );
+        assert_eq!(reads.get(), 1, "the persona reuses its first rig lookup");
         let persona = batch
             .submissions
             .iter()
@@ -667,10 +755,25 @@ fn a_remote_player_containing_the_camera_reaches_the_draw_frame() {
 
 #[test]
 fn remote_body_batches_keep_serial_order_layers_and_budget() {
+    check_remote_body_batches(false);
+}
+
+#[test]
+fn java_mode_pack_players_keep_native_order_layers_and_budget() {
+    check_remote_body_batches(true);
+}
+
+/// Compares the same authored pack crowd with the native serial sampler in both modes.
+fn check_remote_body_batches(java_mode: bool) {
     let (assets, artwork) = catalog(Some("query.frame_alpha < 0.75"), true, "Geometry.default");
     let serial = player_world(&assets, 127, |id| skin(id, false), [0.0, 0.0, -5.0]);
     let parallel = player_world(&assets, 127, |id| skin(id, false), [0.0, 0.0, -5.0]);
-    let mut caches = Caches::default();
+    let profiler = render_scene::RuntimeStageProfiler::new(true);
+    let mut caches = Caches {
+        java_mode,
+        profiler: Some(profiler.clone()),
+        ..Default::default()
+    };
     let mut conversions = PoseConversions::default();
     for alpha in [0.0, 0.25, 0.5, 0.75, 1.0, 0.25] {
         let mut frame = serial.authority().actor_render_frame(alpha);
@@ -688,7 +791,7 @@ fn remote_body_batches_keep_serial_order_layers_and_budget() {
                 &mut conversions,
             )
             .unwrap();
-            hand::NativePoseCache::apply_frame_body(&mut frame, &mut body);
+            hand::NativePoseCache::apply_frame_body(&mut frame, &mut body, &mut conversions);
             expected.push((
                 body.submission.input.identity.runtime_id,
                 body.submission.input.previous_bones,
@@ -696,6 +799,21 @@ fn remote_body_batches_keep_serial_order_layers_and_budget() {
             ));
         }
         let (mut sampled, _) = caches.sample_with_view(&parallel, &artwork, alpha, None);
+        let stats = profiler
+            .take_snapshot_if_due(std::time::Duration::ZERO)
+            .unwrap();
+        let poses = stats.samples[render_scene::RuntimeStage::ActorRemotePoses as usize].count;
+        let admissions =
+            stats.samples[render_scene::RuntimeStage::ActorRemoteAdmission as usize].count;
+        assert!(poses > 0);
+        assert_eq!(
+            poses, admissions,
+            "each sampled batch has one admission pass"
+        );
+        assert!(
+            sampled.java_posed.is_empty(),
+            "authored pack poses must win"
+        );
         let actual: Vec<_> = sampled
             .remotes
             .iter()

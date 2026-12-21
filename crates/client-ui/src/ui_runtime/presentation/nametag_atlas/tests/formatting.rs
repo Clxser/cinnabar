@@ -78,6 +78,47 @@ fn obfuscated_runs_use_same_width_substitutions() {
 }
 
 #[test]
+fn animated_line_reuses_prefix_ink_and_matches_full_paint_after_layout_eviction() {
+    let font = coverage_font();
+    let mut layouts = TextLayoutCache::new(1, 1 << 20);
+    let mut atlas = NametagAtlas::default();
+    let text = Arc::from("§c§lABABAB§kAB§rA");
+    let pages = |page| font_page(&font, page);
+    atlas.line(&text, &font, &mut layouts, &pages).unwrap();
+    for seed in 1..12 {
+        measure_line("B", &font, &mut layouts).unwrap();
+        atlas.set_animation_seed(seed);
+        let reads = std::cell::Cell::new(0);
+        atlas
+            .line(&text, &font, &mut layouts, &|page| {
+                reads.set(reads.get() + 1);
+                pages(page)
+            })
+            .unwrap();
+        let measured = measure_line(&text, &font, &mut layouts).unwrap();
+        let reference = rasterize_line(
+            &measured,
+            &pages,
+            &atlas.palette,
+            ui::TextEffects {
+                obfuscation: atlas.obfuscation.as_ref(),
+                obfuscation_seed: seed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            &*atlas.cells[atlas.lines[&text]].rgba8,
+            padded_pixels(&reference, measured.size)
+        );
+        assert_eq!(
+            reads.get(),
+            3,
+            "only the animated run and overlapping suffix need paint"
+        );
+    }
+}
+
+#[test]
 fn obfuscation_animates_in_place_without_churning_static_cells_or_layouts() {
     let font = coverage_font();
     let mut atlas = NametagAtlas::default();
@@ -232,4 +273,44 @@ fn atlas_edge_cells_keep_the_original_line_width_and_clear_possible_neighbors() 
             assert_eq!(cell.rgba8[last_ink + 4], 0);
         }
     }
+}
+
+/// Even a frozen scoreboard can contain animated glyphs. Compare every frame with a
+/// full scene build and keep the shared geometry when only the atlas changes.
+#[test]
+fn animated_glyphs_still_refresh_on_repeated_frames() {
+    use crate::ui_runtime::presentation::{UiPresentationRuntime, nametags::tests::anchor};
+    let font = Arc::new(coverage_font());
+    let mut runtime = UiPresentationRuntime::new(Arc::clone(&font)).unwrap();
+    let mut reference = UiPresentationRuntime::new(font).unwrap();
+    for view in [&mut runtime, &mut reference] {
+        view.set_nametag_anchors(vec![anchor("§kA"), anchor("B")]);
+    }
+    let first = runtime.nametag_scene();
+    let original = Arc::clone(&first.atlas);
+    let records = first.records.as_ptr();
+    drop(first);
+    let mut animated = false;
+    for seed in 0..32 {
+        runtime.nametag_atlas.set_animation_seed(seed);
+        reference.nametag_atlas.set_animation_seed(seed);
+        reference.published_nametags = None;
+        let frame = runtime.nametag_scene();
+        assert_eq!(frame, reference.nametag_scene());
+        assert_eq!(records, frame.records.as_ptr());
+        animated |= original != frame.atlas;
+    }
+    assert!(animated);
+    // The render world can still own the last snapshot when the next one is published.
+    let retained = runtime.nametag_scene();
+    let original = (*retained).clone();
+    assert!((32..64).any(|seed| {
+        runtime.nametag_atlas.set_animation_seed(seed);
+        runtime.nametag_scene().atlas != retained.atlas
+    }));
+    assert_eq!(*retained, original);
+    runtime.set_nametag_anchors(vec![anchor("A")]);
+    let ordinary = runtime.nametag_scene();
+    runtime.nametag_atlas.set_animation_seed(42);
+    assert!(Arc::ptr_eq(&ordinary, &runtime.nametag_scene()));
 }

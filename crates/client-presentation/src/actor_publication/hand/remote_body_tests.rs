@@ -3,11 +3,13 @@ use super::*;
 use bevy::math::Quat;
 
 mod cosmetic_visibility;
+mod retained;
 mod spectator_view;
 
 /// Adds two remote players sharing skin data but using opposite head rotations, standing in a
 /// resident column so their moves interpolate instead of snapping as moves into unloaded terrain.
-fn spawn_remotes(stream: &mut WorldStream) {
+/// Returns the next ingress sequence.
+fn spawn_remotes(stream: &mut WorldStream) -> u64 {
     let skin = stream
         .authority()
         .actor_player_profile(1)
@@ -136,6 +138,74 @@ fn spawn_remotes(stream: &mut WorldStream) {
     }
     // Retain two evaluated samples after the appearance warmup.
     stream.advance_actor_interpolation_ticks(2);
+    sequence
+}
+
+#[test]
+fn sampled_remote_body_allocates_only_its_drawable_endpoints() {
+    let ((mut stream, _, _, _), _) = super::native_tests::fixture_with_rotation(false);
+    spawn_remotes(&mut stream);
+    let world = stream.authority();
+    let rig = world.actor_rig(2).unwrap();
+    let mut poses = crate::presentation::actors::PoseConversions::default();
+    let mut body = crate::presentation::actors::actor_rig_presentation_cached(
+        &rig,
+        world.actor(2).unwrap(),
+        world.actor_player_profile(2),
+        0.75,
+        &mut poses,
+    )
+    .unwrap();
+    let mut frame = world.actor_render_frame(0.75);
+    let sampled = frame.cached_layers(2).unwrap();
+    assert!(matches!(&sampled.render, std::borrow::Cow::Owned(_)));
+    let layer = sampled
+        .render
+        .iter()
+        .find(|layer| layer.geometry.is_none())
+        .unwrap();
+    let endpoints = 1 + usize::from(!Arc::ptr_eq(&layer.previous_pose, &layer.pose));
+    let (expected, per_endpoint) =
+        test_alloc::count(|| crate::presentation::actors::convert_bones(&layer.pose).unwrap());
+    let (skin, allocations) =
+        test_alloc::count(|| NativePoseCache::apply_frame_body(&mut frame, &mut body, &mut poses));
+    assert!(skin.is_none());
+    assert_eq!(body.submission.input.current_bones, expected);
+    assert_eq!(allocations, endpoints * per_endpoint);
+    let before = body.submission.input.clone();
+    let (_, repeated) =
+        test_alloc::count(|| NativePoseCache::apply_frame_body(&mut frame, &mut body, &mut poses));
+    assert_eq!(repeated, 0, "unchanged sampled endpoints should be shared");
+    assert!(Arc::ptr_eq(
+        &before.current_bones,
+        &body.submission.input.current_bones
+    ));
+    assert!(Arc::ptr_eq(
+        &before.previous_bones,
+        &body.submission.input.previous_bones
+    ));
+
+    // Animation can advance at fixed tick and actor identity.
+    let mut changed = frame
+        .cached_layers(2)
+        .unwrap()
+        .render
+        .iter()
+        .find(|layer| layer.geometry.is_none())
+        .unwrap()
+        .clone();
+    Arc::make_mut(&mut changed.pose)[0].translation_scale[0] += 1.0;
+    let [previous, current] = crate::presentation::actors::PoseConversions::sampled_body(
+        poses.sampled_endpoints(2),
+        &changed,
+    )
+    .unwrap();
+    assert_eq!(previous, before.previous_bones);
+    assert_ne!(current, before.current_bones);
+    assert_eq!(
+        current,
+        crate::presentation::actors::convert_bones(&changed.pose).unwrap()
+    );
 }
 
 #[test]
@@ -180,6 +250,7 @@ fn remote_body_and_persona_publish_sampled_clamps_and_preserve_java_overrides() 
                     ),
                     &artwork,
                     super::super::bodies::BodyCaches {
+                        profiler: None,
                         coverage: &[],
                         camera_subject: None,
                         poses: &mut poses,
@@ -188,6 +259,8 @@ fn remote_body_and_persona_publish_sampled_clamps_and_preserve_java_overrides() 
                         skin_rigs: &mut skin_rigs,
                         equipment: Some(&mut equipment),
                         scratch: &mut super::super::bodies::BodyScratch::default(),
+                        crowd_mode: super::super::bodies::CrowdMode::Exact,
+                        retained: &mut Default::default(),
                     },
                     |_, _, _, _| false,
                     &mut geometries,
@@ -550,6 +623,7 @@ fn sample_shared_bodies<'a>(
         ),
         artwork,
         super::super::bodies::BodyCaches {
+            profiler: None,
             coverage: &[],
             camera_subject: None,
             poses: &mut Default::default(),
@@ -558,6 +632,8 @@ fn sample_shared_bodies<'a>(
             skin_rigs: &mut Default::default(),
             equipment: None,
             scratch: &mut Default::default(),
+            crowd_mode: super::super::bodies::CrowdMode::Exact,
+            retained: &mut Default::default(),
         },
         |_, _, _, _| false,
         &mut Vec::new(),

@@ -169,6 +169,233 @@ fn equipped_stream(entities: Arc<RuntimeEntityAssets>, state: &mut ActorFrameSta
     stream
 }
 
+#[test]
+fn plain_remote_body_needs_no_item_style_or_second_skin_pass() {
+    let entities = fixture(true);
+    let mut world = stream(Arc::clone(&entities));
+    world.advance_actor_interpolation_ticks(1);
+    let (mut runtime, pages) = build_runtime(&entities, None);
+    let authority = world.authority();
+    let rig = authority.actor_rig(2).unwrap();
+    assert!(rig.skin_layers.is_empty());
+    let body = crate::presentation::actors::actor_rig_presentation(
+        &rig,
+        authority.actor(2).unwrap(),
+        None,
+        1.0,
+    )
+    .unwrap();
+    let mut batch = crate::presentation::actors::select_actor_presentations(1, false, None, [body]);
+    let original = batch.submissions.clone();
+    let mut frame = authority.actor_render_frame(1.0);
+    let mut state = ActorFrameState::default();
+    let wings = equipment_layers::attach(
+        &mut batch,
+        &mut runtime,
+        &world,
+        Some(&mut frame),
+        &layers::LayerPoses {
+            local_runtime_id: 1,
+            local_equipment: &Default::default(),
+            java_posed: &Default::default(),
+            combat_visuals: render_api::DEFAULT_COMBAT_VISUALS,
+            local_emote_pose: None,
+            remote_emote_poses: &Default::default(),
+            native_body_sampled: false,
+            local_coverage: false,
+            remote_skin_layers: &Default::default(),
+            native_pose: &state.java_hand.native_pose,
+        },
+        (1.0, 0.05, None, false),
+        |_, _, _| panic!("no equipment inherits a controller style"),
+    );
+    assert!(wings.is_empty());
+    let remaining = frame.remaining_ops();
+    assert!(frame.cached_layers(2).is_some());
+    assert_eq!(frame.remaining_ops(), remaining);
+    let reads = std::cell::Cell::new(0);
+    let pages = state.skin_layers.apply(
+        &mut batch,
+        &pages,
+        |id| {
+            reads.set(reads.get() + 1);
+            authority.actor_rig(id)
+        },
+        &mut state.skin_rigs,
+        |_| panic!("no skin layers to register"),
+        |_, _| None,
+    );
+    assert!(pages.is_none());
+    assert_eq!(reads.get(), 1);
+    assert_eq!(batch.submissions, original);
+}
+
+#[test]
+fn remote_item_sampling_allocates_only_for_a_new_visible_body() {
+    let mut stream = equipped_stream(fixture(false), &mut ActorFrameState::default());
+    stream.advance_actor_interpolation_ticks(1);
+    let world = stream.authority();
+    let mut body = crate::presentation::actors::actor_rig_presentation(
+        &world.actor_rig(2).unwrap(),
+        world.actor(2).unwrap(),
+        None,
+        1.0,
+    )
+    .unwrap()
+    .submission;
+    let view = super::super::culling_capacity_tests::view();
+    let mut storage = None;
+    let sample = |body: &render_model::ActorRigSubmission, storage: &mut _| {
+        equipment_layers::sample_remote_items(&stream, body, Some(&view), storage);
+    };
+    body.world_from_actor[2][3] = 10.0;
+    let (_, cold) = test_alloc::count(|| sample(&body, &mut storage));
+    assert_eq!(cold, 0);
+    assert!(storage.is_none());
+    body.world_from_actor[2][3] = -10.0;
+    sample(&body, &mut storage);
+    assert!(storage.as_mut().unwrap().take().unwrap().armor[1].is_some());
+    let (_, warm) = test_alloc::count(|| sample(&body, &mut storage));
+    assert_eq!(warm, 0);
+    assert!(storage.as_mut().unwrap().take().unwrap().armor[1].is_some());
+}
+
+#[test]
+fn sampled_remote_equipment_matches_direct_publication_through_removal() {
+    let (entities, catalog) = compile_fixture(variant_files(false, None));
+    let (mut runtime, pages) = build_runtime(&entities, Some(catalog));
+    let mut state = ActorFrameState::default();
+    let mut world = equipped_stream(Arc::clone(&entities), &mut state);
+    let input = super::super::culling_capacity_tests::input();
+
+    for equipped in [true, true, false] {
+        if !equipped {
+            world
+                .submit(
+                    4,
+                    WorldEvent::ArmorEquipment(Box::new(protocol::ArmorEquipmentEvent {
+                        actor_runtime_id: 2,
+                        helmet: Default::default(),
+                        chestplate: Default::default(),
+                        leggings: Default::default(),
+                        boots: Default::default(),
+                        body: Default::default(),
+                    })),
+                )
+                .unwrap();
+        }
+        world.advance_actor_interpolation_ticks(1);
+        runtime.begin_frame();
+        let sampled = bodies::sample(
+            Some(&world),
+            &input,
+            (
+                bodies::PoseView {
+                    partial_tick: 1.0,
+                    first_person: true,
+                    java_mode: false,
+                    combat_visuals: Default::default(),
+                    sampling_camera: None,
+                    aspect: 1.0,
+                },
+                None,
+            ),
+            &pages,
+            bodies::BodyCaches {
+                profiler: None,
+                coverage: &[],
+                camera_subject: None,
+                poses: &mut state.poses,
+                java_poses: &mut state.java_poses,
+                native_pose: &mut state.java_hand.native_pose,
+                skin_rigs: &mut state.skin_rigs,
+                equipment: Some(&mut runtime),
+                scratch: &mut state.body_scratch,
+                crowd_mode: super::bodies::CrowdMode::Exact,
+                retained: &mut Default::default(),
+            },
+            |_, _, _, _| false,
+            &mut Vec::new(),
+        );
+        assert_eq!(sampled.remotes.len(), 1);
+        assert_eq!(runtime.sampled_items.contains_key(&2), equipped);
+        let mut assemble = || {
+            publish(
+                &world,
+                &entities,
+                &mut runtime,
+                &pages,
+                &mut state,
+                &input.local_equipment,
+                false,
+            )
+        };
+        let prepared = assemble();
+        let direct = assemble();
+        assert_eq!(prepared.submissions, direct.submissions);
+        assert_eq!(prepared.artwork, direct.artwork);
+        assert_eq!(
+            prepared
+                .submissions
+                .iter()
+                .any(|s| s.input.identity.layer == equipment::ELYTRA_LAYER),
+            equipped
+        );
+        assert!(runtime.sampled_items.values().all(|slot| slot.is_none()));
+    }
+}
+
+#[test]
+fn remote_decoration_tracks_the_selected_slot_and_removal() {
+    use sha2::{Digest, Sha256};
+    let entities = fixture(false);
+    let mut world = equipped_stream(entities, &mut ActorFrameState::default());
+    let id = world
+        .authority()
+        .actor_armor(2)
+        .unwrap()
+        .chestplate
+        .item
+        .identity
+        .network_id;
+    let trim = render_api::ItemTrim {
+        material: "gold".into(),
+        pattern: "sentry".into(),
+    };
+    let layer = equipment::ELYTRA_LAYER;
+    assert!(equipment::remote_decoration(&world, 2, layer).is_none());
+    for (sequence, decorated) in [(4, true), (5, false)] {
+        let mut chest = protocol::NetworkItemStack {
+            network_id: id,
+            count: 1,
+            ..Default::default()
+        };
+        if decorated {
+            chest.extra_data = protocol::apply_item_trim(&[], &trim).unwrap();
+            chest.nbt_digest = Sha256::digest(chest.extra_data.as_ref()).into();
+        }
+        world
+            .submit(
+                sequence,
+                WorldEvent::ArmorEquipment(Box::new(protocol::ArmorEquipmentEvent {
+                    actor_runtime_id: 2,
+                    helmet: Default::default(),
+                    chestplate: chest,
+                    leggings: Default::default(),
+                    boots: Default::default(),
+                    body: Default::default(),
+                })),
+            )
+            .unwrap();
+        let selected = equipment::remote_decoration(&world, 2, layer);
+        assert_eq!(
+            selected.as_ref().and_then(|item| item.trim.as_ref()),
+            decorated.then_some(&trim)
+        );
+        assert!(equipment::remote_decoration(&world, 2, equipment::LAYER_MAIN_HAND).is_none());
+    }
+}
+
 /// Runs actual local or remote layer assembly, including cape suppression and texture replacement.
 fn publish(
     stream: &WorldStream,
@@ -202,7 +429,7 @@ fn publish(
         layers::LayerPoses {
             local_runtime_id: if local { 2 } else { 1 },
             local_equipment: input,
-            java_posed: &[],
+            java_posed: &Default::default(),
             combat_visuals: render_api::DEFAULT_COMBAT_VISUALS,
             local_emote_pose: None,
             remote_emote_poses: &Default::default(),

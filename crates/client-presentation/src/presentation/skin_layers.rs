@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bevy::platform::collections::{HashMap, hash_map::Entry};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use actor_animation::ActorRigSnapshot;
 use render_model::ActorRigGeometry;
@@ -34,8 +34,8 @@ pub struct ActorLayerCache {
     packed: bool,
     rasters: Vec<EquipmentRaster>,
     desired: Vec<EquipmentRaster>,
-    desired_index: HashMap<ImageKey, (EquipmentRaster, usize)>,
-    image_index: HashMap<ImageKey, (EquipmentRaster, usize)>,
+    desired_index: HashSet<ImageKey>,
+    image_index: HashMap<ImageKey, usize>,
     locations: Vec<Option<ActorArtworkLocation>>,
     pages: Option<ActorArtworkPages>,
     poses: LayerPoseCache,
@@ -46,6 +46,12 @@ pub struct ActorLayerCache {
         EquipmentRaster,
         render_model::EntityRigId,
     )>,
+    /// Images drawn by reused layers outside the next [`Self::apply`]'s batch.
+    kept: Vec<EquipmentRaster>,
+    /// Whether the next [`Self::apply`] records [`Self::image_for`] sources.
+    recording: bool,
+    /// The image that gave each identity its location in the last recorded apply.
+    sources: HashMap<render_model::ActorRenderIdentity, EquipmentRaster>,
 }
 
 /// Keys are valid while their corresponding retained raster owns the immutable allocation.
@@ -98,19 +104,47 @@ impl ActorLayerCache {
         if self.desired.is_empty() {
             self.desired_index.clear();
         }
-        if let Entry::Vacant(entry) = self.desired_index.entry(ImageKey::new(&raster)) {
-            entry.insert((raster.clone(), self.desired.len()));
+        if self.desired_index.insert(ImageKey::new(&raster)) {
             self.desired.push(raster);
         }
     }
 
+    /// Keeps `images` resident through the next [`Self::apply`] as if its batch drew them, for
+    /// layers a caller reuses from an earlier frame instead of submitting again.
+    pub fn keep_resident(&mut self, images: impl IntoIterator<Item = EquipmentRaster>) {
+        self.kept.extend(images);
+    }
+
+    /// Makes the next [`Self::apply`] record the image behind each layer it places.
+    pub fn record_sources(&mut self) {
+        self.recording = true;
+    }
+
+    /// The image whose location the last recorded [`Self::apply`] gave `identity`.
+    pub fn image_for(
+        &self,
+        identity: &render_model::ActorRenderIdentity,
+    ) -> Option<&EquipmentRaster> {
+        self.sources.get(identity)
+    }
+
+    /// The published location of a resident image, after any page update.
+    pub fn location_of(&self, image: &EquipmentRaster) -> Option<ActorArtworkLocation> {
+        self.image_location(image)
+    }
+
     /// Resolves one retained source to its published artwork location.
     fn image_location(&self, raster: &EquipmentRaster) -> Option<ActorArtworkLocation> {
+        self.location_for_key(ImageKey::new(raster))
+    }
+
+    /// Resolves a key while its source is borrowed by the current publication.
+    fn location_for_key(&self, key: ImageKey) -> Option<ActorArtworkLocation> {
         #[cfg(test)]
         tests::record_probe();
         self.image_index
-            .get(&ImageKey::new(raster))
-            .and_then(|(_, index)| self.locations[*index])
+            .get(&key)
+            .and_then(|index| self.locations[*index])
     }
 
     /// Retains bounded immutable page slots across camera turns and empty views.
@@ -128,7 +162,7 @@ impl ActorLayerCache {
         if self.desired.iter().all(|raster| {
             self.image_index
                 .get(&ImageKey::new(raster))
-                .is_some_and(|(retained, _)| same_image(retained, raster))
+                .is_some_and(|index| same_image(&self.rasters[*index], raster))
         }) {
             return (base_changed && had_pages).then(|| base.clone());
         }
@@ -140,7 +174,7 @@ impl ActorLayerCache {
             .iter()
             .enumerate()
             .filter_map(|(index, raster)| {
-                (!self.desired_index.contains_key(&ImageKey::new(raster))).then_some(index)
+                (!self.desired_index.contains(&ImageKey::new(raster))).then_some(index)
             })
             .rev()
             .collect();
@@ -207,7 +241,7 @@ impl ActorLayerCache {
             self.rasters
                 .iter()
                 .enumerate()
-                .map(|(index, image)| (ImageKey::new(image), (image.clone(), index))),
+                .map(|(index, image)| (ImageKey::new(image), index)),
         );
     }
 
@@ -237,6 +271,8 @@ impl ActorLayerCache {
     ) -> Option<ActorArtworkPages> {
         self.desired.clear();
         self.decorations.clear();
+        self.sources.clear();
+        let recording = std::mem::take(&mut self.recording);
         self.poses.begin_frame();
         for (index, draw) in batch.submissions.iter_mut().enumerate() {
             if let Some((raster, rig)) =
@@ -247,7 +283,10 @@ impl ActorLayerCache {
                     .push((index, draw.input.identity, raster, rig));
             }
         }
-        for body in &batch.submissions {
+        // Keep only borrowed layers with an image. Page updates can move their slots, so
+        // resolve keys afterwards without another rig lookup or image reference increment.
+        let mut skins = Vec::new();
+        for (index, body) in batch.submissions.iter().enumerate() {
             if body.input.identity.layer != ACTOR_LAYER_BODY || body.route == ActorRigRoute::NoDraw
             {
                 continue;
@@ -259,8 +298,13 @@ impl ActorLayerCache {
                 let Some(raster) = image_raster(&layer.image) else {
                     continue;
                 };
+                let key = ImageKey::new(&raster);
+                skins.push((index, layer, key, recording.then(|| raster.clone())));
                 self.retain_image(raster);
             }
+        }
+        for raster in std::mem::take(&mut self.kept) {
+            self.retain_image(raster);
         }
         let changed = self.update_pages(base);
         for (index, identity, raster, rig) in &self.decorations {
@@ -270,53 +314,46 @@ impl ActorLayerCache {
                     draw.input.rig = *rig;
                 }
                 batch.artwork.insert(*identity, location);
+                if recording {
+                    self.sources.insert(*identity, raster.clone());
+                }
             }
         }
-        for body in &batch.submissions {
-            if body.input.identity.layer != ACTOR_LAYER_BODY || body.route == ActorRigRoute::NoDraw
-            {
-                continue;
-            }
-            let Some(rig) = rig_of(body.input.identity.runtime_id) else {
+        for (index, layer, key, source) in skins {
+            let Some(location) = self.location_for_key(key) else {
                 continue;
             };
-            for layer in rig.skin_layers {
-                let Some(raster) = image_raster(&layer.image) else {
-                    continue;
-                };
-                let Some(location) = self.image_location(&raster) else {
-                    continue;
-                };
-                let Some(geometry) = rigs.rig(&layer.geometry, layer.mesh.as_ref(), &mut register)
-                else {
-                    continue;
-                };
-                let (Some(previous), Some(current)) = (
-                    self.poses.convert(&layer.previous),
-                    self.poses.convert(&layer.current),
-                ) else {
-                    continue;
-                };
-                let mut submission = body.clone();
-                submission.input.identity.layer =
-                    ACTOR_LAYER_SKIN_BASE + layer.image.kind.slot() as u8;
-                submission.input.rig = geometry;
-                submission.input.previous_bones = if layer.hidden_bones.is_empty() {
-                    previous
-                } else {
-                    self.poses.hide(&previous, &layer.hidden_bones)
-                };
-                submission.input.current_bones = if layer.hidden_bones.is_empty() {
-                    current
-                } else {
-                    self.poses.hide(&current, &layer.hidden_bones)
-                };
-                submission.route = ActorRigRoute::Compiled;
-                submission.texture_layer = location.layer();
-                submission.uv_anim = layer.uv_anim;
-                batch.artwork.insert(submission.input.identity, location);
-                self.extras.push(submission);
+            let Some(geometry) = rigs.rig(&layer.geometry, layer.mesh.as_ref(), &mut register)
+            else {
+                continue;
+            };
+            let (Some(previous), Some(current)) = (
+                self.poses.convert(&layer.previous),
+                self.poses.convert(&layer.current),
+            ) else {
+                continue;
+            };
+            let mut submission = batch.submissions[index].clone();
+            submission.input.identity.layer = ACTOR_LAYER_SKIN_BASE + layer.image.kind.slot() as u8;
+            submission.input.rig = geometry;
+            submission.input.previous_bones = if layer.hidden_bones.is_empty() {
+                previous
+            } else {
+                self.poses.hide(&previous, &layer.hidden_bones)
+            };
+            submission.input.current_bones = if layer.hidden_bones.is_empty() {
+                current
+            } else {
+                self.poses.hide(&current, &layer.hidden_bones)
+            };
+            submission.route = ActorRigRoute::Compiled;
+            submission.texture_layer = location.layer();
+            submission.uv_anim = layer.uv_anim;
+            batch.artwork.insert(submission.input.identity, location);
+            if let Some(source) = source {
+                self.sources.insert(submission.input.identity, source);
             }
+            self.extras.push(submission);
         }
         batch.submissions.append(&mut self.extras);
         changed

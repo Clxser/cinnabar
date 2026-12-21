@@ -27,7 +27,7 @@ mod model_frame;
 mod thrown_trident;
 pub use admission::within_actor_candidate_cube;
 pub(crate) use admission::{
-    actor_is_render_candidate, admit_frame_bounds, rig_may_replace_geometry, sample_candidate_scale,
+    actor_is_render_candidate, admit_frame_bounds, candidate_is_visible, sample_candidate_scale,
 };
 use boat::boat_hurt_tilted;
 pub use model_frame::ModelFrame;
@@ -36,7 +36,7 @@ use thrown_trident::present_thrown_trident;
 mod tick_cache;
 pub use tick_cache::PoseConversions;
 use tick_cache::TickKey;
-pub(crate) use tick_cache::{convert_bones, convert_bones_with};
+pub(crate) use tick_cache::{SampledEndpoints, convert_bones, convert_bones_with};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorRigPresentation {
@@ -102,60 +102,8 @@ pub fn rig_may_be_visible(
     frame: Option<&mut actor_animation::ActorRenderFrame<'_>>,
     occluded: impl Fn([f32; 3], [f32; 3]) -> bool,
 ) -> bool {
-    if !actor_is_render_candidate(actor, partial_tick, view) {
-        return false;
-    }
-    let (Some(view), Some(feet)) = (
-        view,
-        interpolated_position(actor, partial_tick.clamp(0.0, 1.0)),
-    ) else {
-        return true;
-    };
-    // The base box cannot prove exclusion for replacement or persona geometry.
-    // Feet-based candidate and distance admission still apply above.
-    if !rig.skin_layers.is_empty() || rig_may_replace_geometry(rig, frame.as_deref()) {
-        return true;
-    }
-    // Per-axis scale and the death tilt never lengthen the up axis past the largest axis scale.
-    let largest_axis = rig
-        .axis_scale
-        .iter()
-        .fold(1.0_f32, |largest, axis| largest.max(axis.abs()));
-    let scale = rig.scale * actor.render_scale() * largest_axis;
-    let culling_bounds = actor_animation::actor_culling_bounds(rig.culling_bounds(), actor, scale);
-    // Culling places the model frame's box at the model origin, as the drawn submission does.
-    let (origin, bounds) = sampled_rig_placement(
-        rig,
-        actor,
-        partial_tick,
-        [
-            rig.scale,
-            rig.axis_scale[0],
-            rig.axis_scale[1],
-            rig.axis_scale[2],
-        ],
-    )
-    .map_or((feet, culling_bounds), |placement| {
-        (
-            placement.model_origin(),
-            placement.frame.culling_bounds(culling_bounds),
-        )
-    });
-    if !actor_bounds_are_visible(origin, scale, bounds, Some(view)) {
-        return false;
-    }
-    let (low, high) = bounds.at(origin, scale);
-    !occluded(low, high)
-        || frame.map_or_else(
-            || {
-                rig.render.iter().any(|layer| {
-                    layer
-                        .render_state
-                        .is_some_and(|raster| raster.may_pass_behind_terrain())
-                })
-            },
-            |frame| frame.has_occlusion_bypass_material(rig.actor.runtime_id),
-        )
+    actor_is_render_candidate(actor, partial_tick, view)
+        && candidate_is_visible(rig, actor, partial_tick, view, frame, |_| {}, occluded)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -364,17 +312,7 @@ fn place(
     partial_tick: f32,
 ) -> Option<ActorRigPresentation> {
     let alpha = partial_tick.clamp(0.0, 1.0);
-    let placement = sampled_rig_placement(
-        rig,
-        actor,
-        alpha,
-        [
-            rig.scale,
-            rig.axis_scale[0],
-            rig.axis_scale[1],
-            rig.axis_scale[2],
-        ],
-    )?;
+    let placement = RigPlacementInputs::body(rig).place(actor, alpha)?;
     let mut presentation = tick.presentation;
     let submission = &mut presentation.submission;
     let identity = &mut submission.input.identity;
@@ -410,46 +348,88 @@ pub(crate) fn sampled_rig_placement(
     alpha: f32,
     authored: [f32; 4],
 ) -> Option<RigPlacement> {
-    let alpha = alpha.clamp(0.0, 1.0);
-    let position = interpolated_position(actor, alpha)?;
-    let yaw = if rig.placement_frame.placement() == Some(assets::placement::ActorYawFrame::Absolute)
-    {
-        0.0
-    } else {
-        actor
-            .status
-            .predicted_render_yaw
-            .unwrap_or_else(|| lerp_degrees(rig.previous_body_yaw, rig.body_yaw, alpha))
-    };
-    let scale = authored[0] * actor.render_scale();
-    if !yaw.is_finite()
-        || !scale.is_finite()
-        || scale <= 0.0
-        || authored.iter().any(|x| !x.is_finite())
-    {
-        return None;
+    RigPlacementInputs::new(rig, authored).place(actor, alpha)
+}
+
+/// The rig facts a placement reads, which hold for the rig's whole tick, so a later frame of
+/// the tick can be placed from the actor alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RigPlacementInputs {
+    absolute_yaw: bool,
+    previous_body_yaw: f32,
+    body_yaw: f32,
+    /// Authored model scale, then the model's own axis scales.
+    authored: [f32; 4],
+}
+
+impl RigPlacementInputs {
+    pub(crate) fn new(rig: &ActorRigSnapshot<'_>, authored: [f32; 4]) -> Self {
+        Self {
+            absolute_yaw: rig.placement_frame.placement()
+                == Some(assets::placement::ActorYawFrame::Absolute),
+            previous_body_yaw: rig.previous_body_yaw,
+            body_yaw: rig.body_yaw,
+            authored,
+        }
     }
-    let frame = ModelFrame::of(actor);
-    let world_from_model = glide_tilted(
-        death_tilted(
-            scaled_axes(
-                boat_hurt_tilted(
-                    frame.world_from_model(actor, alpha, position, yaw, scale, authored[2]),
-                    actor,
-                    alpha,
+
+    /// The inputs of a body drawn at the rig's own authored scales.
+    pub(crate) fn body(rig: &ActorRigSnapshot<'_>) -> Self {
+        Self::new(
+            rig,
+            [
+                rig.scale,
+                rig.axis_scale[0],
+                rig.axis_scale[1],
+                rig.axis_scale[2],
+            ],
+        )
+    }
+
+    /// Places the actor's model at frame `alpha`: interpolated feet, facing, scale and tilts in
+    /// the actor class's model frame.
+    pub(crate) fn place(&self, actor: &ActorSnapshot, alpha: f32) -> Option<RigPlacement> {
+        let authored = self.authored;
+        let alpha = alpha.clamp(0.0, 1.0);
+        let position = interpolated_position(actor, alpha)?;
+        let yaw = if self.absolute_yaw {
+            0.0
+        } else {
+            actor
+                .status
+                .predicted_render_yaw
+                .unwrap_or_else(|| lerp_degrees(self.previous_body_yaw, self.body_yaw, alpha))
+        };
+        let scale = authored[0] * actor.render_scale();
+        if !yaw.is_finite()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || authored.iter().any(|x| !x.is_finite())
+        {
+            return None;
+        }
+        let frame = ModelFrame::of(actor);
+        let world_from_model = glide_tilted(
+            death_tilted(
+                scaled_axes(
+                    boat_hurt_tilted(
+                        frame.world_from_model(actor, alpha, position, yaw, scale, authored[2]),
+                        actor,
+                        alpha,
+                    ),
+                    [authored[1], authored[2], authored[3]],
                 ),
-                [authored[1], authored[2], authored[3]],
+                actor.death_rotation_progress(alpha),
             ),
-            actor.death_rotation_progress(alpha),
-        ),
-        spin_rotation(actor, alpha).or_else(|| glide_rotation(actor, alpha)),
-    );
-    Some(RigPlacement {
-        world_from_model,
-        position,
-        yaw,
-        frame,
-    })
+            spin_rotation(actor, alpha).or_else(|| glide_rotation(actor, alpha)),
+        );
+        Some(RigPlacement {
+            world_from_model,
+            position,
+            yaw,
+            frame,
+        })
+    }
 }
 
 pub fn local_diagnostic_presentation(
@@ -596,25 +576,16 @@ pub fn select_actor_presentations_for_view(
         .then_some(local)
         .flatten()
         .filter(|local| local.submission.input.identity.runtime_id == local_runtime_id);
-    let mut selected = Vec::with_capacity(latest.len() + usize::from(local.is_some()));
-    if let Some(local) = local {
-        selected.push(local);
-    }
-    for remote in latest {
-        if remote.submission.route == ActorRigRoute::NoDraw {
-            selected.push(remote);
-            continue;
-        }
-        if !actor_rig_submission_is_visible(&remote.submission, view) {
-            continue;
-        }
-        selected.push(remote);
-    }
-
-    let mut artwork = HashMap::with_capacity(selected.len());
+    let capacity = latest.len() + usize::from(local.is_some());
+    let selected = local.into_iter().chain(latest.into_iter().filter(|remote| {
+        view.is_none()
+            || remote.submission.route == ActorRigRoute::NoDraw
+            || actor_rig_submission_is_visible(&remote.submission, view)
+    }));
+    let mut artwork = HashMap::with_capacity(capacity);
     let mut skin_families = Vec::<SkinRgba8>::new();
     let mut skin_layer_of = bevy::platform::collections::HashMap::<SkinRgba8, usize>::default();
-    let mut submissions = Vec::with_capacity(selected.len());
+    let mut submissions = Vec::with_capacity(capacity);
     for mut presentation in selected {
         if presentation.submission.route == ActorRigRoute::NoDraw {
             presentation.submission.texture_layer = u32::MAX;
@@ -697,17 +668,27 @@ pub fn body_light(
     submission: &ActorRigSubmission,
     stream: &chunk_pipeline::WorldStream,
 ) -> Option<(u8, u8)> {
-    let feet = submission.world_from_actor.map(|row| row[3]);
-    stream
-        .authority()
-        .actor(submission.input.identity.runtime_id)
-        .map_or_else(
-            || stream.solved_light_at(feet),
-            |actor| {
-                let position = ModelFrame::of(actor).actor_position(&submission.world_from_actor);
-                stream.actor_light_at(actor, position)
-            },
-        )
+    body_light_at(
+        stream,
+        submission.input.identity.runtime_id,
+        &submission.world_from_actor,
+    )
+}
+
+/// [`body_light`] of `runtime_id`'s body placed by `world_from_actor`.
+pub(crate) fn body_light_at(
+    stream: &chunk_pipeline::WorldStream,
+    runtime_id: u64,
+    world_from_actor: &[[f32; 4]; 3],
+) -> Option<(u8, u8)> {
+    let feet = world_from_actor.map(|row| row[3]);
+    stream.authority().actor(runtime_id).map_or_else(
+        || stream.solved_light_at(feet),
+        |actor| {
+            let position = ModelFrame::of(actor).actor_position(world_from_actor);
+            stream.actor_light_at(actor, position)
+        },
+    )
 }
 
 /// Places a rig-frame model, which faces -Z with its right side at +X, so it faces the
