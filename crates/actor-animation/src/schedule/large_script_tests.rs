@@ -141,3 +141,58 @@ fn large_script_crowds_match_serial_through_world_exhaustion_and_warmups() {
         }
     });
 }
+
+/// Colors the rig with an expression longer than the rig's own per-tick allowance.
+fn over_allowance_assets() -> Arc<RuntimeEntityAssets> {
+    let mut compiled = crate::test_support::counting_random_compiled("minecraft:test");
+    let mut long = vec![MolangOp::Push(crate::test_support::scalar(0.0))];
+    for _ in 0..=MAX_MOLANG_OPS_PER_ACTOR_TICK / 2 {
+        long.extend([
+            MolangOp::Push(crate::test_support::scalar(1.0)),
+            MolangOp::Add,
+        ]);
+    }
+    // Expression 1 takes the long body; the ones after it shift along unchanged.
+    let mut expressions = compiled.molang_expressions.to_vec();
+    let first = expressions[1].first_op as usize;
+    let grown = u32::try_from(long.len()).unwrap() - u32::from(expressions[1].op_count);
+    let mut ops = compiled.molang_ops.to_vec();
+    ops.splice(
+        first..first + usize::from(expressions[1].op_count),
+        long.iter().copied(),
+    );
+    expressions[1].op_count = u16::try_from(long.len()).unwrap();
+    expressions[1].max_stack = 2;
+    for expression in &mut expressions[2..] {
+        expression.first_op += grown;
+    }
+    compiled.molang_ops = ops.into();
+    compiled.molang_expressions = expressions.into();
+    Arc::new(RuntimeEntityAssets::from_compiled(compiled.with_unresolved_admissions()).unwrap())
+}
+
+#[test]
+fn first_poses_over_their_own_allowance_retry_once_per_tick() {
+    let mut store = ActorAnimationStore::with_assets(over_allowance_assets());
+    let actor = TestActor::default();
+    store.insert(1, 0, &actor);
+    let actors = HashMap::from([(actor.runtime_id, actor)]);
+    let frame = |_: &TestActor| ActorTickContext {
+        animation_elapsed_ticks: Some(0),
+        ..Default::default()
+    };
+    assert!(store.needs_initial_presentation(&actors, None, None, |_| true));
+    store.prepare_frame(&actors, None, None, false, frame);
+    assert!(!store.get(1).unwrap().pose_evaluated);
+    assert_eq!(store.stats().actor_budget_exhaustions, 1);
+    // Frames in the same tick would fail the same way, so they skip the rig.
+    assert!(!store.needs_initial_presentation(&actors, None, None, |_| true));
+    store.prepare_frame(&actors, None, None, false, frame);
+    assert_eq!(store.stats().actor_budget_exhaustions, 1);
+    // Each tick still evaluates it, and the frames after a tick may try again.
+    store.advance_tick(&actors, None, None, true, false, |_| {
+        ActorTickContext::default()
+    });
+    assert_eq!(store.stats().actor_budget_exhaustions, 2);
+    assert!(store.needs_initial_presentation(&actors, None, None, |_| true));
+}

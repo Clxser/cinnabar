@@ -66,6 +66,7 @@ impl ActorAnimationStore {
                         actor,
                         view,
                         exempt,
+                        self.completed_tick,
                         self.assets.as_deref(),
                         self.pack.as_ref(),
                     )
@@ -126,6 +127,7 @@ impl ActorAnimationStore {
                                 actor,
                                 view,
                                 exempt,
+                                completed_tick,
                                 Some(&assets),
                                 pack.as_ref(),
                             )
@@ -361,10 +363,14 @@ fn initially_admitted(
     actor: &dyn AnimatedActor,
     view: Option<&ActorAnimationView>,
     exempt: Option<u64>,
+    completed_tick: u64,
     vanilla: Option<&RuntimeEntityAssets>,
     pack: Option<&PackCatalog>,
 ) -> bool {
-    if state.initialized || state.fallback == EntityRigFallback::GeometryOnly {
+    if state.initialized
+        || state.fallback == EntityRigFallback::GeometryOnly
+        || state.initial_frame_failed == Some(completed_tick)
+    {
         return false;
     }
     let catalog = if state.pack {
@@ -779,6 +785,13 @@ impl Ledger<'_> {
                 match result {
                     Ok(evaluated) => self.commit(job, evaluated),
                     Err(error) => {
+                        // The rig's own script fails this way again until the next tick.
+                        if !self.advance_history
+                            && !job.state.initialized
+                            && error != EvalError::WorldBudget
+                        {
+                            job.state.initial_frame_failed = Some(self.tick);
+                        }
                         match error {
                             EvalError::ActorBudget => {
                                 self.stats.actor_budget_exhaustions =

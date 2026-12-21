@@ -93,6 +93,9 @@ pub(super) struct ActorRigState {
     pub(super) motion_sampling: Option<Arc<render_frame::motion_sampling::MotionSampling>>,
     pub(super) render_frame: Option<render_frame::FrameState>,
     pub(super) initialized: bool,
+    /// The completed tick whose frame evaluation of the first pose failed on the rig's own script.
+    /// The same tick's inputs fail again, so frames retry the rig only after another tick.
+    pub(super) initial_frame_failed: Option<u64>,
     /// Outside the animation view at its last tick, holding its pose.
     pub(super) culled: bool,
     pub(super) local_swing: Option<LocalSwingProgress>,

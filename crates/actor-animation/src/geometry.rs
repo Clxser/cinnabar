@@ -201,6 +201,7 @@ pub(super) fn resolve_binding(
         render_frame: None,
         clip_clocks: BTreeMap::new(),
         initialized: false,
+        initial_frame_failed: None,
         culled: false,
         java: super::java::JavaMotionState::spawn(actor.body_yaw()),
         local_swing: None,
