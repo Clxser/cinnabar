@@ -21,6 +21,9 @@ pub struct RetainedPaint {
     pub paints: usize,
     /// The atlas keys the screen last required, kept across paints and replays.
     pub(super) required: super::dependencies::RequiredKeys,
+    /// Each draw's nodes from the last paint, reused draw by draw while a running animation
+    /// keeps the whole paint from being reused.
+    pub(super) segments: Option<super::segments::Segments>,
 }
 
 /// A completed paint and everything it read that a later frame compares.
@@ -72,7 +75,7 @@ impl PaintInputs {
         }
     }
 
-    fn matches(&self, frame: &PaintFrame<'_>, art: &ScreenArt<'_>) -> bool {
+    pub(super) fn matches(&self, frame: &PaintFrame<'_>, art: &ScreenArt<'_>) -> bool {
         self.start == (frame.nodes.len(), *frame.next)
             && self.metrics == frame.metrics
             && self.solid_page == frame.solid_page
@@ -105,6 +108,7 @@ impl RetainedPaint {
     pub fn forget(&mut self) {
         self.last = None;
         self.required.clear();
+        self.segments = None;
     }
 
     /// Keeps a completed paint whose animations have all settled.

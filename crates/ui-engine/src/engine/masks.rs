@@ -39,9 +39,16 @@ pub(crate) struct PreparedRasters {
     rows: BTreeSet<String>,
     images: BTreeMap<String, UiTexturePage>,
     sprites: Vec<PendingSprite>,
+    /// Requests made so far, so a caller can tell whether one draw's painting made any.
+    touches: u64,
 }
 
 impl PreparedRasters {
+    /// Requests made so far.
+    pub(super) fn touches(&self) -> u64 {
+        self.touches
+    }
+
     /// Publishes only each painter's namespace and resolves its already transformed sprite
     /// nodes, returning the atlas work that [`Self::repeat`] performs again for a reused paint.
     pub(crate) fn publish(
@@ -113,6 +120,7 @@ impl Canvas<'_> {
         if !self.textures.admits(path) {
             return None;
         }
+        self.prepared.touches += 1;
         self.prepared
             .sources
             .insert((self.textures.canonical(path).into_owned(), size));
@@ -149,6 +157,7 @@ impl Canvas<'_> {
         color: [u8; 4],
         blend: UiBlendMode,
     ) -> Result<(), PaintError> {
+        self.prepared.touches += 1;
         self.prepared.namespaces.insert(namespace.to_owned());
         let Some(clip) = self.clip() else {
             return Ok(());
@@ -491,6 +500,7 @@ mod tests {
         ];
         let key = "client-raster:fixture/row".to_owned();
         let prepared = PreparedRasters {
+            touches: 0,
             sources: BTreeSet::new(),
             namespaces: BTreeSet::from(["client-raster:fixture/".into()]),
             rows: Default::default(),

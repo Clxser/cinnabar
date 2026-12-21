@@ -9,6 +9,7 @@ use super::{
     Art, Canvas, FormEngine, ScreenArt, dependencies, host_edit,
     retained_paint::{PaintInputs, Painted, RetainedPaint, reusable},
     screen::{CustomRenderer, PaintError, PaintFrame},
+    segments::{self, SegmentPass},
     text_paint::{Measure, label_font, label_metrics, label_positioned},
     tooltip,
 };
@@ -68,9 +69,9 @@ impl FormEngine {
         retained.paints += 1;
         if !reusable(&art) {
             retained.forget();
-            return paint(textures, frame, art, render, None);
+            return paint(textures, frame, art, render, None, false);
         }
-        paint(textures, frame, art, render, Some(retained))
+        paint(textures, frame, art, render, Some(retained), reuse)
     }
 }
 
@@ -160,7 +161,7 @@ pub(super) fn render_with<R: Borrow<FormRender>>(
     let Some(render) = prepare_with(textures, frame, art, draw, None) else {
         return Ok(None);
     };
-    paint(textures, frame, art, render.borrow(), None)
+    paint(textures, frame, art, render.borrow(), None, false)
 }
 
 /// Paints `render`, and records into `retained` what a later frame needs to reuse the paint.
@@ -170,7 +171,12 @@ fn paint(
     art: ScreenArt<'_>,
     render: &FormRender,
     mut retained: Option<&mut RetainedPaint>,
+    reuse: bool,
 ) -> Result<Option<EngineFrame>, PaintError> {
+    // Draws reuse last frame's segments only while what the screen was painted from holds.
+    let previous = retained
+        .as_deref_mut()
+        .and_then(|retained| retained.segments.take());
     // A paint that fails part-way leaves nothing to reuse.
     if let Some(retained) = retained.as_deref_mut() {
         retained.forget();
@@ -179,6 +185,12 @@ fn paint(
     let start = frame.nodes.len();
     let px = frame.metrics.scale.get() * FONT_DESIGN_PIXEL_TEXELS as f32;
     let mut atlas = textures.set.lock();
+    let mut segments = retained.is_some().then(|| {
+        let revision = textures.set.revision(&atlas);
+        let previous =
+            previous.filter(|previous| reuse && previous.current(render, frame, &art, revision));
+        SegmentPass::new(render, frame, &art, previous)
+    });
     let layouts = &mut *frame.layouts;
     let mut canvas = Canvas {
         prepared: Default::default(),
@@ -213,7 +225,13 @@ fn paint(
     if inputs.is_some() {
         canvas.animator.record();
     }
-    let painted = paint_nodes(&mut canvas, render, art, &mut *frame.renderers);
+    let painted = paint_nodes(
+        &mut canvas,
+        render,
+        art,
+        &mut *frame.renderers,
+        segments.as_mut(),
+    );
     // Recording stops even when painting failed, so later samples are not collected.
     let animation = inputs.is_some().then(|| canvas.animator.finish_record());
     let top = painted?;
@@ -244,7 +262,13 @@ fn paint(
         ),
         top,
     };
-    if let (Some(retained), Some(inputs), Some(animation)) = (retained, inputs, animation)
+    let Some(retained) = retained else {
+        return Ok(Some(painted));
+    };
+    if let Some(segments) = segments {
+        retained.segments = Some(segments.finish(textures.set.revision(&atlas)));
+    }
+    if let (Some(inputs), Some(animation)) = (inputs, animation)
         && !animation.playing()
     {
         retained.remember(Painted {
@@ -273,6 +297,7 @@ fn paint_nodes(
     render: &FormRender,
     art: ScreenArt<'_>,
     renderers: &mut [&mut dyn CustomRenderer],
+    mut segments: Option<&mut SegmentPass>,
 ) -> Result<Vec<Range<usize>>, PaintError> {
     let view = art.view;
     let mut top: Vec<Range<usize>> = Vec::new();
@@ -291,6 +316,11 @@ fn paint_nodes(
                     observer.bounds.include(bounds);
                 }
                 painted?;
+            } else if let Some(pass) = segments.as_deref_mut()
+                && index < overlay_start
+                && segments::reusable_draw(node)
+            {
+                canvas.paint_segment(index, node, renderers, pass)?;
             } else {
                 canvas.paint(node, renderers)?;
             }

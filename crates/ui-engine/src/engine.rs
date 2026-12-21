@@ -4,6 +4,7 @@
 //! carrier's atlas pages. One virtual pixel is one GUI pixel of the HUD's scale
 //! (needs native measurement against Bedrock's own scale-index rule).
 mod scene_policy;
+mod segments;
 pub mod tooltip;
 
 pub(crate) mod masks;
@@ -731,6 +732,21 @@ impl Canvas<'_> {
         node: &DrawNode,
         renderers: &mut [&mut dyn CustomRenderer],
     ) -> Result<(), PaintError> {
+        if self.awaits_animation(node) {
+            return Ok(());
+        }
+        let drawn = node.animate(
+            &mut self.animator,
+            self.now,
+            self.art.clocks,
+            Some(&self.textures),
+        );
+        self.paint_drawn(node, drawn, renderers)
+    }
+
+    /// Whether `node` is a flip-book sprite whose frames are not ready, which paints nothing
+    /// and is not animated yet.
+    fn awaits_animation(&self, node: &DrawNode) -> bool {
         if let Draw::Sprite { texture, .. } = &node.draw
             && node
                 .anim
@@ -744,16 +760,19 @@ impl Canvas<'_> {
                         )
                     })
                 })
-            && !self.textures.animation_ready(texture)
         {
-            return Ok(());
+            return !self.textures.animation_ready(texture);
         }
-        let drawn = node.animate(
-            &mut self.animator,
-            self.now,
-            self.art.clocks,
-            Some(&self.textures),
-        );
+        false
+    }
+
+    /// Paints `node` as its animations leave it, `drawn`.
+    fn paint_drawn(
+        &mut self,
+        node: &DrawNode,
+        drawn: json_ui::Animated,
+        renderers: &mut [&mut dyn CustomRenderer],
+    ) -> Result<(), PaintError> {
         let floats =
             matches!(&node.draw, Draw::Custom { renderer, .. } if renderer == tooltip::RENDERER);
         let clip = if floats {
