@@ -468,3 +468,35 @@ fn controller_view_opens_effects_when_the_toast_press_opens_nothing() {
     assert!(!h.app.world().resource::<MenuRuntime>().is_visible());
     assert!(h.runtime().mob_effect_screen().is_open());
 }
+
+/// When the UI runtime last changed, which a frame that changes nothing leaves alone so the UI
+/// frame built from it may repeat.
+fn runtime_changed_at(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
+    bevy::ecs::change_detection::DetectChanges::last_changed(
+        &h.app.world().resource_ref::<UiRuntimeResource>(),
+    )
+}
+
+#[test]
+fn idle_frames_leave_the_ui_runtime_unchanged() {
+    let mut h = Harness::new(true);
+    h.app.update();
+    let settled = runtime_changed_at(&h);
+    h.app.update();
+    h.app.update();
+    assert_eq!(runtime_changed_at(&h), settled);
+}
+
+#[test]
+fn idle_blocked_frames_leave_the_ui_runtime_unchanged() {
+    let mut h = Harness::new(true);
+    // A world without a stream has no local actor, which blocks the effect and emote screens.
+    h.app
+        .world_mut()
+        .init_resource::<crate::runtime::world::ClientWorld>();
+    h.app.update();
+    let settled = runtime_changed_at(&h);
+    h.app.update();
+    h.app.update();
+    assert_eq!(runtime_changed_at(&h), settled);
+}

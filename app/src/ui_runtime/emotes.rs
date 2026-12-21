@@ -144,8 +144,14 @@ pub(crate) fn drive_emote_input(mut input: EmoteInput) {
     if blocked {
         input.observed.modifiers.reset_all();
         input.keyboard.clear();
-        input.runtime.emotes_mut().close();
-        input.runtime.emotes_mut().stop();
+        // Closing a closed wheel and stopping no emote change nothing the UI frame reads.
+        client_shell::ui_resources::update(&mut input.runtime, |runtime| {
+            let emotes = runtime.emotes_mut();
+            let changed = emotes.is_open() || emotes.playback().is_some();
+            emotes.close();
+            emotes.stop();
+            changed
+        });
         if let Some(presentation) = input.presentation.as_mut() {
             client_shell::ui_resources::update(presentation, |presentation| {
                 presentation.set_emote_pointer(None)
@@ -377,11 +383,19 @@ pub(crate) fn drive_emote_input(mut input: EmoteInput) {
                 }
             }
         }
-    } else if let Some(presentation) = input.presentation.as_deref_mut() {
-        presentation.set_emote_pointer(None);
+    } else if let Some(presentation) = input.presentation.as_mut() {
+        client_shell::ui_resources::update(presentation, |presentation| {
+            presentation.set_emote_pointer(None)
+        });
         input.observed.pointer = None;
     }
-    if let Some(preferences) = input.runtime.emotes_mut().take_preferences()
+    // Only taking saved preferences changes the runtime.
+    let mut taken = None;
+    client_shell::ui_resources::update(&mut input.runtime, |runtime| {
+        taken = runtime.emotes_mut().take_preferences();
+        taken.is_some()
+    });
+    if let Some(preferences) = taken
         && let Some(menu) = input.menu.as_deref_mut()
     {
         menu.set_emote_slot_preferences(preferences.clone());

@@ -88,7 +88,12 @@ pub(crate) fn drive_mob_effect_screen_input(mut input: MobEffectInput) {
     let keyboard: Vec<_> = input.keyboard.read().cloned().collect();
     if blocked {
         input.modifiers.reset_all();
-        input.runtime.close_mob_effect_screen();
+        // Closing a closed screen changes nothing the UI frame reads.
+        client_shell::ui_resources::update(&mut input.runtime, |runtime| {
+            let open = runtime.mob_effect_screen().is_open();
+            runtime.close_mob_effect_screen();
+            open
+        });
         return;
     }
     // Focus lost and regained in one batch leaves the window focused but the batch rejected.

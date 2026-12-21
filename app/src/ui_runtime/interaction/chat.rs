@@ -73,7 +73,9 @@ pub(crate) fn drive_chat_ui_actions(
     let menu_visible = menu.as_ref().is_some_and(|menu| menu.is_visible());
     let bed =
         !menu_visible && input_available && runtime.local_sleeping() && !runtime.chat_focused();
-    presentation.set_bed_pointer(pointer.filter(|_| bed));
+    client_shell::ui_resources::update(&mut presentation, |presentation| {
+        presentation.set_bed_pointer(pointer.filter(|_| bed))
+    });
     // The bed screen's keys, including a keyboard Menu Cancel, are routed with the frame's keys.
     if bed && let Some(button) = menu_cancel_mouse(menu.as_deref(), &mouse_buttons) {
         mouse_buttons.reset(button);
@@ -103,7 +105,9 @@ pub(crate) fn drive_chat_ui_actions(
         return;
     }
     if menu_visible || !runtime.chat_focused() || !input_available {
-        presentation.set_chat_pointer(None);
+        client_shell::ui_resources::update(&mut presentation, |presentation| {
+            presentation.set_chat_pointer(None)
+        });
         gesture.cancel();
         return;
     }
