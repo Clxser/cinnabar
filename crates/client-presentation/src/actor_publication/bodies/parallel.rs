@@ -71,13 +71,13 @@ pub(in crate::actor_publication) enum CrowdMode {
 }
 
 impl CrowdMode {
-    /// Remote players reuse recent layers by default; `0` samples every frame and `1` draws
-    /// completed ticks.
+    /// Remote players draw completed ticks by default; `0` samples every frame and `2` reuses
+    /// recent layers for an interval based on distance.
     fn from_setting(value: Option<&str>) -> Self {
         match value {
             Some("0") => Self::Exact,
-            Some("1") => Self::Tick,
-            _ => Self::Adaptive,
+            Some("2") => Self::Adaptive,
+            _ => Self::Tick,
         }
     }
 }
@@ -191,11 +191,11 @@ mod tests {
     use super::CrowdMode;
 
     #[test]
-    fn remote_players_reuse_recent_layers_unless_a_mode_is_chosen() {
-        for setting in [None, Some(""), Some("adaptive"), Some("unknown")] {
-            assert_eq!(CrowdMode::from_setting(setting), CrowdMode::Adaptive);
+    fn remote_players_draw_completed_ticks_unless_a_mode_is_chosen() {
+        for setting in [None, Some(""), Some("1"), Some("unknown")] {
+            assert_eq!(CrowdMode::from_setting(setting), CrowdMode::Tick);
         }
         assert_eq!(CrowdMode::from_setting(Some("0")), CrowdMode::Exact);
-        assert_eq!(CrowdMode::from_setting(Some("1")), CrowdMode::Tick);
+        assert_eq!(CrowdMode::from_setting(Some("2")), CrowdMode::Adaptive);
     }
 }

@@ -860,10 +860,10 @@ reservations. Equipment placement reuses unchanged owner and attachment inputs. 
 retain clip masks and name indices sized to each skeleton. Rig plans and prepared skins
 share cape and cosmetic attachment bindings. Camera movement skips extra pose evaluation
 for ordinary remote players when neither tick endpoint can read the camera.
-Distance-based layer reuse for ordinary remote players is the default, and
-[`CINNABAR_CROWD_MODE`](docs/agents/live-testing.md) can select full frame sampling or
-an optional tick mode that interpolates completed tick poses for eligible remote players.
-Tick mode can lose fine motion during turns and swings.
+Tick mode, which interpolates completed tick poses for eligible remote players and reuses
+their finished layers between ticks, is the default and can lose fine motion during turns
+and swings. [`CINNABAR_CROWD_MODE`](docs/agents/live-testing.md) can select full frame
+sampling or distance-based layer reuse.
 Matched visual comparisons and hardware qualification remain incomplete.
 Remote players remain eligible while their collision box contains the camera. Render and
 animation bounds containing the eye survive frustum rejection after distance admission;
